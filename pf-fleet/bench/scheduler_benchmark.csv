@@ -1,0 +1,6 @@
+Policy,T_interval_s,Deadline_Miss_Rate,Mean_Decision_Error,Mean_Staleness,Mean_Allocated_Nu
+S0,0.5,100.0%,0.0%,0.00,50.0
+S1,0.5,0.0%,0.5%,0.33,33.5
+S2,0.5,0.0%,0.0%,0.00,33.0
+S3,0.5,0.0%,0.0%,0.00,20.0
+S4,0.5,0.0%,0.0%,0.00,7.3

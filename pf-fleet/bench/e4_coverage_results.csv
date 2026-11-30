@@ -1,0 +1,2 @@
+Metric,SE_cluster (Proposed),SE_naive (Baseline),Coverage_Delta
+Empirical 95% CI Coverage,80.0%,63.0%,+17.0%

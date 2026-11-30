@@ -1,0 +1,5 @@
+Family,sigma_b2,sigma_w2,Ratio_w_b,Nu_Optimal_Exact,Nu_Optimal_WarpPadded,Baseline_Oliva_Nu50,Baseline_Single_Nu1
+Battery,0.0004,0.012,30.0,6,32,50,1
+Bearing,0.0008,0.018,22.499999999999996,5,32,50,1
+Turbofan,0.0005,0.015,30.0,6,32,50,1
+CrackGrowth,0.001,0.025,25.0,6,32,50,1

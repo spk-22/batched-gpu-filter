@@ -1,0 +1,491 @@
+Revised Proposal and Implementation Plan
+Decision-Focused, Deadline-Aware Compute Allocation for Batched GPU Prognostics of Heterogeneous Component Fleets
+PAGP Lab EL project, planned as a research paper. Part A replaces the novelty framing of the earlier proposal. Part B is the revised implementation plan and replaces the earlier plan docx.
+PART A. REVISED PROPOSED SOLUTION AND NOVELTY
+A1. Why the Current Framing Is Weak
+You are right that the current version is incremental. Checked against the literature review you attached and the extra searches I ran, each of the four earlier gaps looks like this:
+Earlier gap
+What already exists
+Verdict
+G1 Batched fleet engine
+Gorospe et al. (PHM 2017) already say distributed prognostics could assign one filter per GPU thread. pytcl documents batched GPU particle filters (documentation, not a study).
+Enabler, not a contribution. Keep it as infrastructure.
+G2 Divergence-aware prediction
+Early exit, sorting, compaction and work queues are known Monte Carlo GPU techniques. Murray, Lee and Jacob report that a persistent-threads fix for their rejection resampler lost more than it gained.
+Useful supporting measurement, not a headline. A measured negative result for D4 is still reportable.
+G3 Adaptive particle counts
+KLD-sampling (Fox 2001) adapts sample size on a CPU. Rule A (ESS) is classical. Rule B (Monte-Carlo-error) is the standard sample-size formula.
+Not novel. Keep Rules A and B only as baselines.
+G4 Deadline-aware scheduler
+No paper found that scales particle budgets to a fixed interval for a fleet. Related: event-triggered 'as needed' prognostics computation for one system (Lebesgue sampling-based FDP, PHM Society), and Broadie et al. (2011) sequential allocation in finance.
+Most distinctive of the four, but it needs a principled objective. Currently it has none.
+The common problem: all four describe how to run faster, but none says what the compute is for. The prior GPU prognostics paper (Gorospe et al.) reports no accuracy comparison at all, and maintenance-planning papers that use RUL (de Pater, Carrillo Galera and Mitici 2021; Lee and Mitici) consume probabilistic RUL and make threshold decisions, but never ask how much computation each decision needed. That gap is where the revised contribution sits.
+A2. Revised Contributions
+The ranking below is by how defensible the novelty is, not by how interesting it sounds. Every claim lists what is already known, what is new, and how it will be measured. All 'not found' statements come from a limited search (about ten searches plus the six papers in your literature table), not a full survey. Read the papers named in section A5 before using the word 'first' anywhere.
+C1 (headline). Decision-focused, sequential compute allocation across a fleet on the GPU
+Idea. Fleet operators do not need the same RUL precision for every component. The actual decision is usually a threshold test: replace a component at its next maintenance opportunity if the probability of failing before that opportunity, P_i = P(RUL_i <= tau_i), exceeds a limit p*. A component with P_i near 0.00 or near 1.00 is decided after a few samples. Only components with P_i close to p* need many samples. So the GPU should spend particle-steps where the decision is still uncertain, in rounds, and stop components as soon as they are decided.
+Already known. Allocating simulation effort where it reduces error of an exceedance probability is established in finance: Broadie, Du and Moallemi (Management Science 57(6), 2011) use a sequential design that gives more inner replications to the scenarios that matter for estimating loss probabilities. Gordy and Juneja (Management Science 56(10), 2010) analyse budget allocation between outer and inner simulation. Feng et al. (arXiv:2008.13087) and Zhang et al. (arXiv:2203.15929) extend this with non-uniform allocation and sample recycling. These are CPU, finance and single-estimator methods. In prognostics, the Politecnico di Milano paper 'Predictive Maintenance by Risk Sensitive Particle Filtering' improves failure-probability estimation for one component by changing the filter, and the Lebesgue sampling-based FDP paper runs prognostics computation 'as needed' for one system. I did not find a paper that allocates GPU sampling effort across a fleet by the state of each maintenance decision.
+New here. (a) Casting fleet RUL prediction as a round-based, decision-focused sampling problem with a stopping rule per component. (b) A cluster-robust confidence interval that accounts for the fact that the future-trajectory samples of one state particle share the same state (a plain binomial interval is too narrow; this is checkable, see E4). (c) A GPU realisation using prefix sums over per-component sample counts so each round is a single batched launch. (d) A deadline link: the round loop stops when the interval's compute budget is spent and reports which components are still undecided.
+How it helps. In a real fleet most components are far from the decision boundary at any given time (new or nearly failed). If only a fraction f of components is near the boundary, the particle-steps needed for the same decision accuracy fall by up to roughly 1/f compared with uniform allocation. This is the reason to expect a gain, but it depends on the fleet mix, so the experiment varies f (E6). If all components are near the boundary the gain disappears, and the paper must say so.
+Headline metric. Decision error rate (missed replacements plus unnecessary replacements) at equal GPU time, and particle-steps needed to reach a fixed decision error. This is a number a maintenance planner cares about, unlike speedup alone.
+Risk. Reviewers may say it is known sequential simulation applied to a new domain. Counter: the contribution is the formulation for fleet prognostics, the GPU design and the measured decision-level evaluation; do not claim a new statistical method.
+C2. Splitting each component's budget between state particles (Nx) and future-trajectory samples (Nu)
+Idea. RUL prediction cost is proportional to Nx x Nu x steps: Nx state particles, each simulated forward over Nu future trajectories (future usage and noise). Oliva and Bertram (PHM 2014) state this cost structure and fix Nu = 50 in their case study. The two parameters are not equal in cost: a state particle must be carried through the filter at every time step (propagate, weight, resample), while an extra future trajectory costs only when a prediction is made. They also reduce different uncertainty.
+Statistics. For the probability estimate P_i, with equal weights after resampling, the estimator has variance sigma_b^2 / Nx + sigma_w^2 / (Nx Nu), where sigma_b^2 is the variance across state particles of the conditional failure probability (state uncertainty) and sigma_w^2 is the average variance across future trajectories given a state (usage and noise uncertainty). This is the classical two-stage (cluster) sampling formula, the linear special case of nested simulation. For a cost of c_x per state particle (filter cost amortised over the prediction interval) and c_u per future trajectory, the budget-optimal Nu is Nu* = sqrt( (c_x / c_u) x (sigma_w^2 / sigma_b^2) ). The two variance components can be estimated online from the particles' own outcomes with a one-way variance decomposition (ANOVA).
+Already known. Two-stage sampling theory is textbook; nested-simulation allocation is in Gordy and Juneja (2010). Chu et al. (EURASIP 2011) show on a GPU that trading basis particles for local predictions can reduce total time at equal accuracy, but for the filtering step, not for prognostics prediction. I did not find a prognostics paper that chooses Nu per component from measured variance components, and Oliva and Bertram treat Nu as fixed.
+New here (and GPU-specific). (a) Per-component, online choice of Nx and Nu in heterogeneous fleets, using two time scales: Nx changes slowly (it costs every filter step) and Nu changes per round (it costs only at prediction). (b) A hardware-aware cost ratio c_x / c_u measured on the GPU and on the CPU: if the ratio differs, so does the optimum, which is a testable claim. (c) With one warp per state particle and one lane per future trajectory, the cost of Nu is flat from 1 to 32 and steps at multiples of 32, so on a GPU Nu* should be rounded up to warp multiples. This is a hypothesis to test, not an established result. (d) 'State-limited' detection: if sigma_b^2 / Nx alone already exceeds the target error, more future trajectories cannot help, and the component is flagged to receive more filter particles.
+How it helps. Less wasted simulation: components dominated by state uncertainty stop spending on Nu, and components dominated by usage uncertainty stop spending on Nx. Measured as error of P_i (or of the RUL median and interval) at equal total cost, against fixed Nu = 50, Nu = 1 and an ESS-based Nx rule.
+Risk. The gain depends on sigma_w^2 / sigma_b^2 differing across components. If it is similar everywhere, a single global split is nearly as good. E5 checks this directly.
+C3 (stretch). Fleet-level probabilistic output with shared future usage
+Idea. Planning needs fleet-level quantities, for example the probability that at least k of N components fail before their maintenance slots, which drives spare-parts stock. de Pater, Carrillo Galera and Mitici (2021) schedule maintenance for a fleet with a limited spare stock using RUL prognostics, and Lee and Mitici use probabilistic RUL in a deep-reinforcement-learning scheduler. Components flown on the same missions share future usage, so their RULs are correlated. Sampling future usage independently per component would understate fleet-level risk.
+Design. The cuRAND Philox counter used for future-usage samples is keyed by (seed, mission id, trajectory index, step) instead of component id, so components on the same mission see identical usage draws. Compute P(at least k fail) from the shared samples and compare with the independent-sampling approximation.
+Status. I did not find a GPU study that does this. It needs a defined mission-sharing structure in the virtual fleet, so it is a stretch goal with a go/no-go decision at the end of week 7. It must not delay C1 and C2.
+Supporting contributions (measured evidence, not novelty claims)
+Batched heterogeneous-fleet engine: segmented layout, one specialised kernel per model family, cuRAND Philox. This is the enabling infrastructure for C1 and C2 and also supplies the CPU-versus-GPU speedups and the break-even size. Murray et al. note GPU resampling should generally not be used below about 2^10 particles, so resampling is batched across components, not launched per component.
+Divergence study (D1 to D5) and the thread-to-work mapping: lanes = future trajectories of one state particle (M1) versus lanes = different state particles (M2). M1 gives a shared state per warp; M2 does not. This also tests whether a persistent-thread queue (D4) pays off in prognostics prediction, where task-length variation comes from threshold crossing, unlike the rejection-sampling variation in Murray et al.
+Cost model used online: the performance model from the earlier plan now feeds the scheduler and the C2 cost ratio, so its accuracy has a direct effect on the results.
+Optional variants (only after the core is done)
+Batched particle-flow filter (Oliva and Bertram 2014). They report the same state-of-charge accuracy with 10 particles as a standard PF with 100, and no resampling step (so no collective operations). They also report weaker accuracy at the first prediction (relative accuracy 72.83% against 87.05% in their experiment table) and test only state estimation. Implementing the closed-form flow with per-component matrix inversions is a large task. Take a go/no-go decision at the end of week 8; if no, cite it as future work.
+Batched DTW-based online model assignment (Mitici and de Pater 2021), so fleet heterogeneity comes from data. They use only 8 proprietary units and run on CPU. C-MAPSS has 100 or more training engines per subset, which would suit it, but this is a separate project-sized task. Future work.
+A3. Revised Research Questions
+RQ1 (decision-focused allocation): At equal GPU time, how much lower is the fleet decision error of round-based, decision-focused sampling than uniform allocation, fixed Nu = 50, and ESS-based or Monte-Carlo-error adaptive particle counts? How does the gain depend on the share of components near the decision boundary?
+RQ2 (Nx versus Nu): Do online variance-component estimates predict the best split between state particles and future trajectories? Does the best split differ between components, between model families, and between GPU and CPU cost ratios?
+RQ3 (validity): Does a cluster-robust interval that respects shared state per particle reach its nominal coverage where a plain binomial interval does not?
+RQ4 (real time): With the allocation inside a fixed update interval, what is the largest fleet one GPU can serve with a low deadline-miss rate and low decision error?
+RQ5 (GPU engineering): How much do batching, thread-to-work mapping (M1 versus M2) and divergence mitigation contribute, and where is the CPU-versus-GPU break-even?
+RQ6 (stretch): Does sharing future-usage samples between components on the same mission change fleet-level risk estimates compared with independent sampling?
+A4. Revised Abstract Draft and Novelty Statement
+Abstract draft (fill in numbers only after final experiments): Model-based prognostics of component fleets requires, for every component, a filter update and a Monte Carlo prediction that is often used for a simple maintenance decision: replace if the probability of failing before the next opportunity exceeds a limit. Existing GPU prognostics work accelerates the prediction for a single system and reports speed, not decision quality. We treat fleet prediction as a decision-focused sampling problem. We present a batched CUDA engine for heterogeneous fleets that (i) estimates, per component, the variance due to state uncertainty and due to future usage, and from them splits its budget between state particles and future trajectories; (ii) samples in rounds, stopping components whose maintenance decision is already resolved by a cluster-robust interval; and (iii) fits the rounds into a fixed update interval with a measured cost model. On NASA battery, bearing and turbofan data and virtual fleets of up to N components, [result 1], [result 2], [result 3].
+Novelty statement (narrowed, use only after the reading in A5): To the best of our knowledge, no prior work evaluates GPU sampling effort for fleet prognostics at the level of maintenance decisions, or allocates it between state particles and future trajectories per component from online variance estimates under a fixed update-interval deadline. The sampling-allocation ideas themselves come from nested simulation (Gordy and Juneja 2010; Broadie, Du and Moallemi 2011); our contribution is their formulation for fleet prognostics, the GPU design, and the measured evaluation.
+A5. What I Checked, What I Did Not, and What to Read Before Claiming Novelty
+Checked in this session (web searches): nested-simulation allocation literature exists (Gordy and Juneja; Broadie et al.; Feng et al.; Zhang et al.); Oliva and Bertram state cost proportional to Nx x Nu and use Nu = 50; the NASA GPU paper states it found no earlier GPU prognostics publication and parallelises the prediction step; there are PHM papers on faster particle filters (Xiao, Coble and Hines, IJPHM 2023, auxiliary PF), event-triggered computation (Lebesgue sampling-based FDP), and risk-sensitive PF (Politecnico di Milano); and maintenance-planning papers that consume probabilistic RUL (de Pater et al.; Lee and Mitici).
+Not checked: I read only abstracts and excerpts of the papers listed in this section A5 except for the six full texts in your literature table. The statement that no prior prognostics paper does Nx/Nu allocation or decision-focused sampling comes from roughly ten searches, which is not enough to claim novelty. Do the full Scholar, IEEE Xplore and ACM search from your proposal section 12 with these added terms: nested simulation prognostics, two-stage sampling remaining useful life, sequential allocation exceedance probability, decision-focused prognostics, probability of failure before next maintenance.
+Reading list (read in this order; links as found in searches, verify before citing):
+Gordy and Juneja, Nested Simulation in Portfolio Risk Measurement, Management Science 56(10), 1833-1848, 2010 (working paper: Federal Reserve FEDS 2008-21).
+Broadie, Du and Moallemi, Efficient Risk Estimation via Nested Sequential Simulation, Management Science 57(6), 1172-1194, 2011.
+Oliva and Bertram, On the Use of Particle Flow to Enhance the Computational Performance of Particle-Filtering-based Prognostics, PHM Society 2014: https://papers.phmsociety.org/index.php/phmconf/article/download/2421/1385
+Gorospe et al., GPU Accelerated Prognostics, PHM Society 2017: https://ntrs.nasa.gov/api/citations/20170012211/downloads/20170012211.pdf
+Predictive Maintenance by Risk Sensitive Particle Filtering (Politecnico di Milano repository): https://re.public.polimi.it/bitstream/11311/968317/2/Predictive%20Maintenance%20by%20Risk%20Sensitive%20Particle%20Filtering_11311-968317_Zio.pdf (confirm authors and venue).
+Lebesgue sampling-based fault diagnosis and prognosis (PHM Society): https://papers.phmsociety.org/index.php/phmconf/article/download/2444/1408 (confirm title, authors and year).
+de Pater, Carrillo Galera and Mitici, Criticality-based Predictive Maintenance Scheduling for Aircraft Components with a Limited Stock of Spare Components, 2021, DOI 10.3850/978-981-18-2016-8_074-cd.
+Lee and Mitici, Multi-objective design of aircraft maintenance using Gaussian process learning and adaptive sampling, Reliability Engineering and System Safety 218, 2022.
+Feng et al., Optimal Nested Simulation Experiment Design via Likelihood Ratio Method, arXiv:2008.13087; Zhang et al., Sample Recycling for Nested Simulation, arXiv:2203.15929 (preprints; check if published).
+Xiao, Coble and Hines, Auxiliary Particle Filter for Prognostics and Health Management, IJPHM 14(2), 2023, https://doi.org/10.36001/ijphm.2023.v14i2.3485
+Lyathakula and Yuan, A Cloud-based Real-time Probabilistic RUL Estimation using the SMC Method, arXiv:2411.17824 (parallel SMC for one structure; related real-time work).
+From your literature table: Chu et al. 2011, Murray et al. 2016, Fox 2001, Mitici and de Pater 2021, plus Hwang and Sung and Leser et al. (not yet read).
+PART B. REVISED IMPLEMENTATION PLAN
+B0. Honest Assessment
+Feasible in 14 weeks if the core is limited to C1 and C2 plus the batched engine. C3, the particle-flow variant and DTW are optional and have go/no-go points.
+The new work adds statistics (variance decomposition, sequential stopping) on top of the engine. Most of it is a few hundred lines on the host, and the GPU kernels barely change; the extra effort is in testing and in generating reference ('ground truth') answers.
+Ground truth needs care. For decision error, truth is defined by a very large-sample reference run of the same model (for example Nx = 10,000 and Nu = 100 for each component). That measures how well allocation approximates the model's own answer. For real data, truth is the actual failure time of each unit, and there is only one failure per unit, so real data supports RUL accuracy and decision-outcome checks but not statistical tests of fleet-level behaviour. Report both and say which is which.
+Virtual fleets are needed for large sizes, since the real sets are small (a few dozen batteries, 17 FEMTO bearings, 100 turbofan training units). Say so in the paper.
+All numeric targets are hypotheses and must be reset after the pilot runs in weeks 4 and 6. Report measured values.
+B1. Decisions Carried Over and New Decisions
+Toolchain: final engine in CUDA C++, Numba CUDA as the PAGP second model, CuPy only for quick checks.
+Random numbers: cuRAND Philox with the counter built from (seed, component, particle, trajectory index, step). For C3 only, the component field is replaced by a mission id for the future-usage draws.
+Particle range: Nx per component from 100 to 10,000 (grid 100, 300, 1,000, 3,000, 10,000). Nu from 1 to 128. Combinations that do not fit in GPU memory are skipped and reported.
+Definitions: Nx = state particles kept by the filter. Nu = future-trajectory samples per state particle (future usage plus process noise). For families without an input (bearing, turbofan, crack), Nu draws different future noise paths.
+Decision rule: replace component i at its next maintenance opportunity tau_i if P_i = P(RUL_i <= tau_i) > p*. p* takes the values 0.01, 0.05 and 0.10. tau_i is sampled for the virtual fleet from a maintenance-slot schedule (for example every 50 cycles) and set from dataset conventions for real data.
+Scheduler (carried over, now driven by C1 and C2): per interval, mandatory filter updates, then prediction rounds under the remaining time budget, with components ranked by cost to resolve and particle counts set by C2.
+Baselines for allocation: uniform (same Nx and Nu for all), fixed Nu = 50 (Oliva and Bertram style), Rule A (ESS-based Nx), Rule B (Monte-Carlo-error Nx), optional Rule C (KLD-style comparator, Fox 2001).
+Schedule: 14 weeks. Weeks 1 to 10 build and run each experiment as its feature is ready, week 10 is a scripted re-run on a frozen commit, weeks 11 to 14 are the paper.
+B2. Datasets and Download Links
+Direct download links for battery, randomized battery, bearings, FEMTO, C-MAPSS and milling are the ones listed on NASA's repository page. Links can move; if one fails, open the landing page and follow the entry by name.
+Dataset
+Use
+Download link
+Repository landing page
+Citations required for the paper
+https://www.nasa.gov/Intelligent-Systems-Division/Discovery-and-Systems-Health/Pcoe/Pcoe-Data-Set-Repository/
+Mirror: https://data.phmsociety.org/nasa
+5. Battery Data Set
+Battery capacity-fade model
+https://phm-datasets.s3.amazonaws.com/NASA/5.+Battery+Data+Set.zip
+11. Randomized Battery Usage
+Extra battery trajectories (RW1 to RW28); also gives real variable load for the future-usage model
+https://phm-datasets.s3.amazonaws.com/NASA/11.+Randomized+Battery+Usage+Data+Set.zip
+4. Bearings (IMS)
+Bearing health index
+https://phm-datasets.s3.amazonaws.com/NASA/4.+Bearings.zip
+10. FEMTO Bearing
+Second bearing set; train/test split
+https://phm-datasets.s3.amazonaws.com/NASA/10.+FEMTO+Bearing.zip
+6. Turbofan (C-MAPSS)
+Turbofan health index
+https://phm-datasets.s3.amazonaws.com/NASA/6.+Turbofan+Engine+Degradation+Simulation+Data+Set.zip
+If the link fails: progpy.datasets.nasa_cmapss.load_data (documented to load from NASA's PCoE dataset), or the contact address on NASA's repository page.
+3. Milling (optional)
+Optional fifth family
+https://phm-datasets.s3.amazonaws.com/NASA/3.+Milling.zip
+Crack growth (Paris law)
+Synthetic, generated by your script
+No download; cite the parameter source you use.
+Other software: NASA progpy (particle filter, Monte Carlo predictor, dataset loaders): https://nasa.github.io/progpy/ and https://github.com/nasa/progpy. Keep raw data read-only, store sha256 checksums of every zip, and write cleaned arrays to data/processed.
+B3. Environment, Tools and Repository
+Item
+Choice
+GPU
+Any NVIDIA GPU, or a Colab/Kaggle T4. Use one GPU for all paper numbers; record name, driver and CUDA version; repeat the main experiment on a second GPU if possible.
+Languages
+CUDA C++ (engine), C++ with OpenMP (CPU baselines), Python (data, host-side statistics prototype, plots), Numba CUDA (second model).
+Libraries
+cuRAND (Philox), CUB (segmented reduce, scan, sort), Thrust optional, CuPy for checks, SciPy and statsmodels for reference statistics.
+Profiling
+Nsight Systems, Nsight Compute, NVML or nvidia-smi.
+Tracking
+One CSV per experiment: date, git commit, GPU, driver, config (fleet size, Nx, Nu, families, p*, fraction near boundary, seed), variant, stage times, decision error, accuracy metrics. Never edit by hand.
+pf-fleet/
+  data/raw, data/processed     downloaded zips + checksums; cleaned arrays
+  models/                      Python reference + CUDA device functions
+  fleet/                       fleet generator (params, histories, age mix, tau_i, missions)
+  cpu/                         sequential and OpenMP filter + prediction
+  reference/                   large-sample reference generator (ground-truth P_i, RUL)
+  gpu/                         engine, layouts M1/M2, rounds, scheduler
+  stats/                       variance decomposition, cluster-robust CI, stopping rules
+  gpu_numba/                   Numba variant
+  eval/                        accuracy metrics, decision metrics, coverage
+  bench/, plots/, paper/       experiment drivers + CSVs; one script per figure; LaTeX
+B4. Step-by-Step Implementation
+Step 1. Data and model families (weeks 1 to 2)
+Batteries: capacity per cycle from the battery sets; classic units B0005, B0006, B0007, B0018; end of life commonly 30 percent fade (1.4 Ah of 2 Ah); check the readme. Randomized-battery loads (RW1 to RW28) give real variable-load profiles for the future-usage model.
+Bearings: health index (RMS or kurtosis, smoothed) from IMS and FEMTO; FEMTO's failure threshold is in the PHM 2012 challenge description, confirm the value there.
+Turbofan: single health index per engine built from selected C-MAPSS sensors, treated as a measured signal. Do not claim it is a physical model.
+Crack growth: synthetic Paris law da/dN = C (delta K)^m, random C and m in published ranges.
+Models (start values, tune on training units): battery C(k) = a exp(b k) + c exp(d k), state (a, b, c, d); bearing h(k) = a exp(b k); turbofan linear or exponential index; crack Paris law. Each has process noise, measurement noise, a failure threshold, and a future-trajectory generator (load profile for batteries, future noise for the others).
+Write each model in Python and as a CUDA device function; test equality of noise-free trajectories.
+Step 2. Fleet generator (week 2)
+Inputs: fleet size, family mix (1 to 4 families), seed, horizon spread, and the age mix: the target fraction f of components whose P_i will be near p* at the evaluation time. Control f by choosing each component's current age relative to its true end of life. This knob is essential for RQ1.
+Per component: family, sampled parameters (priors fitted on real training units), replayed or simulated history, true end of life, maintenance opportunity tau_i, and (for C3) a mission id.
+Outputs reproducible from a seed for fleet sizes 100, 300, 1,000, 3,000, 10,000.
+Step 3. CPU baselines and reference generator (weeks 3 to 4)
+B0 single-thread C++ particle filter (propagate, weight, ESS = 1 / sum(w^2), systematic resampling when ESS < N/2) with two-level prediction: for each state particle j and each future trajectory k, simulate to threshold or horizon and record RUL_jk.
+B1 OpenMP version. B2 progpy run on a small fleet for correctness (check progpy's current ParticleFilter and MonteCarlo predictor interfaces).
+Reference generator: for each component and time, run Nx = 10,000 and Nu = 100 (or the largest feasible) and store the reference P_i, RUL median and interval, and the reference decision at each p*. Cache to disk. This is the ground truth for E4 to E7.
+Pilot: measure particle-steps per second for B0 and B1, and the separate costs c_x (filter cost per state particle per step) and c_u (cost of one future trajectory per unit horizon). Save to pilot_cpu.csv.
+Checkpoint: RUL plots on one battery and one bearing look sensible; metrics code tested on a toy case; reference files exist for a 100-component fleet.
+Step 4. Batched GPU engine v1 (weeks 5 to 6)
+Layout: structure-of-arrays, per-component offsets, components sorted by family, one specialised kernel per family, model parameters in constant memory.
+Filter: propagate and weight per particle; per-component normalisation and ESS by segmented reduction (CUB or one block per component with warp shuffles and shared memory); segmented prefix sum plus binary search for systematic resampling when ESS is low.
+Prediction with two mapping options built in from the start: M1 lanes = Nu future trajectories of one state particle (the state is loaded once per warp, and Nu is padded to multiples of 32 when beneficial); M2 lanes = different state particles. Each thread loops to threshold or horizon with early exit and writes RUL_jk (or only the indicator RUL_jk <= tau_i plus RUL for percentiles).
+Aggregation: per particle, the fraction of its Nu trajectories failing by tau_i (this is p_j, needed for cluster statistics); per component, mean, between-particle variance, within-particle variance, and RUL percentiles (CUB segmented sort or histogram percentile, compared with exact on a subset).
+Variants: G0 one launch per component; G1 batched per family.
+Correctness gate (E1): same fleet and seeds, GPU versus CPU: median RUL within 1 percent and RMSE within 2 percent in FP64; then FP32 versus FP64. Do not continue until it passes.
+Step 5. Variance decomposition and cluster-robust intervals (week 7)
+For a component with state particles j = 1..Nx, each with Nu future trajectories, let p_j be the fraction of particle j's trajectories that fail by tau_i, and P_hat the mean of p_j (use weights if not resampled).
+P_hat      = (1/Nx) * sum_j p_j
+MS_between = Nu * Var_j(p_j)            MS_within = (1/Nx) * sum_j [ p_j (1 - p_j) * Nu / (Nu - 1) ]
+sigma_w^2  = MS_within                  sigma_b^2 = max( (MS_between - MS_within) / Nu , eps )
+SE_cluster = sqrt( Var_j(p_j) / Nx )    SE_naive  = sqrt( P_hat (1 - P_hat) / (Nx Nu) )
+Use SE_cluster for decisions. SE_naive ignores shared state and is expected to be too small when sigma_b^2 is large; E4 measures the coverage difference.
+Edge cases: with Nu = 1, p_j is 0 or 1 and the decomposition is not identifiable; start every component with Nu0 of at least 4 (one pilot round). With P_hat at 0 or 1 the variance is zero by chance; add a continuity correction (for example add 0.5 successes and 0.5 failures, Wilson-style interval) so components do not stop on zero evidence.
+Multiple looks: stopping repeatedly inflates the error rate. Use a per-round significance level alpha / R_max (Bonferroni) or an alpha-spending schedule, and test the resulting decision error in E6 instead of assuming it.
+Step 6. Nx / Nu allocation (week 7 to 8)
+Costs: from the pilot, c_x = filter cost per state particle over the number of steps between predictions plus per-particle prediction setup; c_u = cost per future trajectory ~ (average steps to threshold) x (time per step). Measure both on the CPU and on the GPU. On the GPU with mapping M1, c_u is flat for Nu from 1 to 32 and rises in steps of 32; measure this with a microbenchmark.
+Nu* = sqrt( (c_x / c_u) * (sigma_w^2 / sigma_b^2) ),  clamped to [1, Nu_max]; round up to a multiple of 32 under M1 when the cost curve is a step
+Nx* = smallest value with  sigma_b^2 / Nx + sigma_w^2 / (Nx * Nu*) <= SE_target^2,  clamped to [100, 10,000]
+Two time scales: Nx_i changes slowly (update every K intervals, smooth with an exponential average, change by at most a factor of 2 per update, and never below 100); Nu_i is set each prediction round.
+State-limited flag: if sigma_b^2 / Nx alone exceeds the target, more future trajectories cannot help; the component is flagged and its Nx target is raised at the next slow update.
+Baselines to implement in the same engine: uniform split, fixed Nu = 50, Nu = 1, Rule A (ESS-based Nx), Rule B (Monte-Carlo-error Nx), optional Rule C (KLD-style).
+Step 7. Decision-focused round-based sampler (week 8)
+Per prediction interval, for all components in parallel:
+Pilot round: every component gets Nu0 trajectories per state particle (Nu0 about 4). Compute P_hat, sigma_b^2, sigma_w^2, SE_cluster.
+Undecided set U = components with |P_hat - p*| <= z_r * SE_cluster (z_r from the per-round significance level). Everything else is decided: replace if P_hat > p*, keep otherwise.
+For each undecided component compute the extra Nu needed to resolve it: let delta = |P_hat - p*|; require sigma_b^2 / Nx + sigma_w^2 / (Nx * Nu) <= (delta / z_r)^2. If sigma_b^2 / Nx alone is already larger, mark state-limited. Otherwise Nu_req = sigma_w^2 / ( Nx * ( (delta / z_r)^2 - sigma_b^2 / Nx ) ).
+Budget: remaining time for this interval is converted to particle-steps by the cost model (step 10). Sort undecided components by cost to resolve (ascending) and give each its extra Nu until the budget runs out (greedy: resolves the most components per unit cost). Cap extra Nu per round so a few borderline components cannot use the whole budget.
+Prefix-sum the per-component sample counts and launch one batched prediction kernel. Update statistics. Repeat from step 2 for at most R_max rounds (for example 6).
+Output: decision per component, P_hat with interval, flags: decided, undecided at deadline, state-limited.
+Comparison policies for the same total particle-steps or the same GPU time: P0 uniform, P1 fixed Nu = 50, P2 uniform with ESS-based Nx, P3 uniform with Monte-Carlo-error Nx, P4 proposed C1 only (Nu fixed by rule), P5 proposed C1 plus C2 (full).
+Step 8. Divergence mitigation and mapping (week 8 to 9)
+D1 sort components by expected horizon (previous median RUL); D2 warp-level early exit with ballot; D3 stream compaction every K steps (K around 16 to 64); D4 persistent-thread work queue; D5 separate streams per family.
+Compare M1 and M2 mappings with each D variant. Record warp execution efficiency, occupancy, kernel time with Nsight Compute.
+D4 may not pay off (Murray et al. observed this in a different kernel). If it does not, report it with the profile data that explains why.
+Step 9. Real-time scheduler (week 9)
+Fixed update interval T (1 s or 0.5 s). Mandatory: filter updates for all components. Then prediction rounds from step 7 under budget B_T = T - measured filter time - margin.
+Policies for the ablation: S0 predict all components every interval at full particles; S1 round-robin subset at full particles; S2 uniform particle scaling to fit B_T; S3 urgency ranking only; S4 proposed (rounds from step 7 with the budget).
+Metrics: deadline miss rate, decision error against reference, undecided-at-deadline rate, staleness, mean Nu per component.
+The host-side scheduler launches batches and times stages with CUDA events.
+Step 10. Cost and performance model (week 9)
+Prediction time = (sum over components of Nx_i x Nu_i x average steps) / (throughput x warp efficiency); filter time is memory-bound (bytes per particle per step divided by achieved bandwidth plus segmented-operation cost); add transfer time and Amdahl limits.
+Fit constants on small fleets, predict large ones (parity plot with a 20 percent band). The scheduler uses this model online, corrected by the last intervals' measured times.
+Step 11. Stretch items (decide at end of week 7 and week 8)
+C3 shared-usage fleet risk: keyed Philox draws by mission id; compute P(at least k fail before their slots) from shared samples and compare with the independent product (Poisson-binomial) approximation against a large reference. Go only if steps 1 to 7 are on time.
+Batched particle-flow variant (Oliva and Bertram): go only if the core ablation is done by week 9. Measure accuracy per particle and runtime against the standard PF at Nx = 10, 30, 100.
+Step 12. Second parallel model and demo (weeks 9 to 10)
+Numba CUDA version of the battery and bearing pipeline for PAGP, with speedup and lines of code compared against the CUDA C++ engine. Optional OpenACC or OpenMP prediction stage.
+Simple demo: fleet map of P_i with decided / undecided colours and a latency trace.
+B5. Experiment Matrix
+Experiment
+Design
+First run / tier
+E1 Correctness
+GPU versus CPU and progpy; FP64 and FP32; same fleet and seeds. Report differences in RUL median, 5th and 95th percentiles and P_i.
+Week 6 / core
+E2 Cost parameters and breakdown
+Measure c_x and c_u on CPU and GPU (M1 and M2), time split into filter, prediction, aggregation, transfer. Check the warp-multiple step in c_u for M1. Compare with NASA's finding that prediction dominates.
+Weeks 6 to 7 / core
+E3 Scaling and break-even
+Fleet sizes 100 to 10,000 and Nx 100 to 10,000 (skip what does not fit memory; roughly 40 to 50 bytes per particle, measure it). Variants B0, B1, G0, G1, final. Smallest size where the GPU wins.
+Weeks 6 to 7 / core (supporting)
+E4 Variance estimates and coverage (RQ3)
+On fleets with reference answers: compare online sigma_b^2 and sigma_w^2 estimates with reference values; coverage of nominal 95 percent intervals for SE_cluster versus SE_naive across Nx, Nu and P_i from 0.01 to 0.99.
+Week 7 / core
+E5 Nx versus Nu (RQ2)
+For each family and several components: grid over (Nx, Nu) at equal total cost; find the empirical optimum; compare with Nu* from the formula, fixed Nu = 50 and Nu = 1; repeat with CPU and GPU cost ratios; check the warp-multiple rounding.
+Weeks 7 to 8 / core
+E6 Decision-focused allocation (RQ1)
+Policies P0 to P5; fractions near boundary f = 10, 30, 60 percent; p* = 0.01, 0.05, 0.10; fleet sizes 1,000 and 10,000. Metrics: decision error (missed and false replacements), particle-steps and GPU time, undecided rate. Include a test that the multiple-looks correction holds the error rate.
+Week 8 / core (headline)
+E7 Real time (RQ4)
+Intervals T = 1 s and 0.5 s, policies S0 to S4, fleets 1,000 to 10,000, at least 600 intervals.
+Week 9 / core
+E8 Divergence and mapping (RQ5)
+M1 versus M2 with D1 to D5 cumulative; heterogeneity (1 to 4 families, horizon spread); warp efficiency.
+Weeks 8 to 9 / core
+E9 Real-data end to end
+Batteries, bearings, turbofan: RUL error at 40 to 80 percent of life, alpha-lambda, relative accuracy, prognostic horizon; replacement decisions compared with actual failures; allocation methods versus fixed-N at equal compute.
+Week 9 / core
+E10 Precision
+FP32 versus FP64: RUL median, P_i and decisions.
+Week 9 / core
+E11 Cost model validation
+Predicted versus measured time for points not used in fitting.
+Week 9 / core
+E12 Shared-usage fleet risk (RQ6)
+P(at least k fail) with shared versus independent usage draws against a large reference; vary mission-sharing level.
+Week 9 / stretch
+E13 Particle-flow variant
+Accuracy per particle and runtime versus standard PF.
+Week 9 / stretch
+Run each experiment as soon as its feature works. Week 10 is a scripted re-run of all core experiments on a frozen commit, and only that re-run supplies numbers for the paper.
+Measurement rules: discard 3 warm-up runs; 10 timed runs per configuration with different seeds; median and 95 percent confidence interval (bootstrap); GPU timing with synchronisation and CUDA events, transfers included; fixed CPU thread count and power mode, laptop plugged in; paired tests (Wilcoxon signed-rank) over components for accuracy comparisons; for decision error report counts of missed and false replacements, not only the rate.
+B6. Metrics and Quantified Targets
+All values are hypotheses with three levels: minimum (paper still valid), target, stretch. Reset after the pilots in weeks 4 and 6. The gain from C1 depends on the fleet mix; the targets assume at most 30 percent of components near the decision boundary.
+Metric
+Minimum
+Target
+Stretch
+Measured in
+C1: particle-steps to reach decision error of 2% or less, versus uniform allocation
+1.3x fewer
+2x fewer
+4x fewer
+E6, f = 30%
+C1: decision error at equal GPU time, versus fixed Nu = 50
+20% lower
+40% lower
+60% lower
+E6
+C1: gain when f = 60% (stated honestly)
+no loss
+1.2x
+1.5x
+E6
+Decision error rate under multiple-looks correction
+within 2x nominal
+within 1.2x nominal
+at nominal
+E6
+C2: error of P_i at equal cost, versus fixed Nu = 50 and Nu = 1
+1.2x lower
+1.5x lower
+2x lower
+E5
+C2: formula's Nu* within one grid step of empirical optimum
+60% of components
+80%
+90%
+E5
+C2: optimum differs between CPU and GPU cost ratios
+reported either way
+reported with explanation
+predicted by model
+E5
+Coverage of nominal 95% interval, SE_cluster
+90% to 98%
+93% to 97%
+94% to 96%
+E4
+Coverage of SE_naive (reported for contrast)
+reported
+reported
+reported
+E4
+GPU speedup vs single-thread CPU (1,000 components, Nx 1,000, Nu 50, as measured)
+10x
+20x
+50x
+E3
+GPU speedup vs all-core CPU
+1.5x
+3x
+6x
+E3
+GPU vs naive per-component launches (G0)
+3x
+10x
+30x
+E3
+Warp execution efficiency after D1 to D3
+60%
+80%
+90%
+E8
+Deadline miss rate, proposed scheduler S4
+under 5%
+under 1%
+0%
+E7
+Largest fleet in a 1 s interval at decision error of 5% or less
+1,000
+3,000
+10,000
+E7
+GPU vs CPU agreement (median RUL / RMSE)
+2% / 4%
+1% / 2%
+0.5% / 1%
+E1
+Real-data RUL error of proposed allocation vs fixed-N at equal compute
+within 10%
+within 5%
+better
+E9
+Performance model error
+within 35%
+within 20%
+within 10%
+E11
+Accuracy metrics: RUL error at several prediction times, relative accuracy, prognostic horizon, alpha-lambda, interval coverage. Decision metrics: missed replacements, false replacements, undecided at deadline. Performance metrics: stage times, particle-steps per second, speedup, warp efficiency, occupancy, DRAM bandwidth, memory footprint.
+B7. Plots and Tables for the Paper
+Fig.
+Content
+From
+F1
+System overview: filter, two-level prediction, variance decomposition, round loop, scheduler; layout of particle buffer and mapping M1/M2
+Drawn
+F2
+Decision error vs GPU time for P0 to P5 (one curve each), for f = 10, 30, 60 percent (three panels)
+E6 (headline)
+F3
+Particle-steps needed to reach 2 percent decision error, bars per policy and per f
+E6
+F4
+Round-by-round fraction of undecided components (a funnel), for one fleet
+E6
+F5
+Coverage of nominal 95 percent interval: SE_cluster vs SE_naive as a function of sigma_b^2 / sigma_w^2
+E4
+F6
+Estimated vs reference sigma_b^2 and sigma_w^2 (parity plots)
+E4
+F7
+Error of P_i vs Nu at equal cost (U-shaped curve) for a battery, a bearing and a turbofan component, with formula's Nu* marked
+E5
+F8
+Cost per future trajectory vs Nu on the GPU under M1 (staircase at multiples of 32) vs CPU (linear)
+E2
+F9
+Optimal Nu on CPU vs GPU cost ratios, per family
+E5
+F10
+Speedup vs fleet size (log-log) for B1, G0, G1, final; break-even marked
+E3
+F11
+Runtime breakdown stacked bars (CPU vs GPU)
+E2
+F12
+Ablation: D1 to D5, M1 vs M2, with 95 percent CI
+E8
+F13
+Warp efficiency vs horizon spread, per variant
+E8
+F14
+Real time: deadline miss rate and decision error vs fleet size for S0 to S4; staleness CDF
+E7
+F15
+Real data: RUL vs true RUL with bands; alpha-lambda; replacement decision timeline vs actual failure
+E9
+F16
+Cost-model parity plot with 20 percent band; roofline
+E11
+F17
+(stretch) P(at least k fail): shared vs independent usage sampling vs reference
+E12
+Tables: T1 datasets and families; T2 hardware and software; T3 decision error and cost per policy (core result); T4 Nx/Nu results per family; T5 speedups with CI; T6 ablation with warp efficiency; T7 real-data accuracy; T8 real-time results.
+Results CSV columns: experiment, variant, policy, family_mix, n_components, nx, nu, frac_near_boundary, p_star, seed, t_filter, t_predict, t_aggregate, t_transfer, t_total, particle_steps, decision_missed, decision_false, undecided, rmse_rul, rel_accuracy, coverage95_cluster, coverage95_naive, warp_eff, occupancy, miss_rate, gpu, commit.
+B8. Fourteen-Week Schedule With Go/No-Go Checks
+Weeks
+Work
+Gate
+1 to 2
+Data download and checksums; health signals; model families; fleet generator with age-mix knob; novelty search and full reading of Gordy and Juneja, Broadie et al., Oliva and Bertram, Gorospe et al.
+Family plots; reproducible fleets; related-work notes. If the search finds a paper that already does C1 or C2, change the framing now
+3 to 4
+CPU baselines B0 to B2; metrics code; reference generator; cost pilot
+Sensible RUL plots; reference files; pilot_cpu.csv; reset targets
+5 to 6
+GPU engine v1 with M1 and M2; correctness; G0 and G1. Run E1, start E2 and E3
+E1 passes; pilot GPU speed; reset targets again
+7
+Variance decomposition and cluster-robust intervals; cost parameters; Nx/Nu formula. Run E2, E3 and E4. Decide C3 go/no-go
+E4 shows coverage results; formula implemented
+8
+Nx/Nu allocation and baselines; round-based sampler; start divergence variants. Run E5 and E6. Decide particle-flow go/no-go
+First decision-error curves versus baselines
+9
+Scheduler; cost model; D1 to D5; Numba variant; stretch items if on time. Run E7 to E11 (and E12, E13 if started). Code freeze at the end of the week and tag the commit
+First-pass results for all core experiments; frozen commit
+10
+Scripted final re-run of core experiments on the frozen commit; fix only bugs and re-run affected ones; lab report and demo; no new features
+Final CSVs; lab deliverables
+11
+Figures F1 to F17 and tables T1 to T8 regenerate from one command; write system design and setup
+One-command figure build
+12
+Introduction, related work, results for RQ1 to RQ3
+Draft sections 1 to 6
+13
+Results for RQ4 and RQ5, discussion, threats to validity, abstract
+Full first draft
+14
+Revision; check each claim against a number; guide review; formatting and references
+Submission-ready paper
+B9. Risks and Responses
+Risk
+Response
+Reviewers call C1 and C2 known sampling theory in a new domain
+Frame the contribution as formulation, GPU design and decision-level measurement; cite Gordy and Juneja and Broadie et al. prominently; avoid the word 'first'; add the CPU-versus-GPU cost-ratio and warp-multiple findings as the hardware-specific part.
+Little gain from C1 because many components are near the boundary
+This is expected at high f; report the gain as a function of f and say where it vanishes. Real fleets have mixed ages, so also report the age mix of the real-data sets.
+sigma_b^2 and sigma_w^2 estimates too noisy at small Nx or Nu
+Pilot round with Nu0 of at least 4; smoothing across rounds; lower bound eps; show estimation error in E4.
+Stopping rule inflates decision error
+Bonferroni or alpha-spending per round; test in E6; report observed error rate.
+Ground truth is model-based, not real
+State this plainly. For real data use actual failure outcomes (E9) and report both; avoid statistical claims about fleets from real data.
+GPU gain smaller than expected
+Use the cost model to explain; the allocation results (particle-steps saved) hold on any hardware, so the paper does not rest on speedup alone.
+D4 work queue does not help
+Report with profile evidence; Murray et al. saw the same in a different kernel.
+Scope creep
+Core is C1, C2 and the engine. Cut order: particle-flow, C3, milling family, OpenACC, Rule C, energy, S1 and S3. Do not cut E1, E4, E5, E6, E9.
+Virtual fleets from few real units
+State it; show consistency across several random fleets; confirm key results on real-data subsets.
+B10. Paper Outline
+Title and abstract: the decision-level problem, the three design ideas, two or three measured numbers.
+Introduction: fleet prognostics, cost of model-based prediction, what GPU prognostics did so far (speed on one system, no decision-level evaluation), what is missing, contributions.
+Related work: GPU prognostics (Gorospe et al.); faster PF prognostics (Oliva and Bertram; Xiao et al.); parallel and adaptive PF (Chu et al.; Murray et al.; Fox); nested and sequential simulation (Gordy and Juneja; Broadie et al.); risk-sensitive and event-triggered prognostics; fleet maintenance planning that consumes RUL (de Pater et al.; Lee and Mitici; Mitici and de Pater).
+Problem formulation: models, decision rule, two-level prediction, cost per state particle and per future trajectory, deadline.
+Method: engine and layouts; variance decomposition; Nx/Nu allocation; round-based sampler with cluster-robust stopping; scheduler; cost model.
+Experimental setup: datasets, virtual fleets (what is real and what is synthetic), reference generation, baselines, hardware, statistics.
+Results by RQ1 to RQ6.
+Discussion: when decision-focused allocation helps and when it does not; GPU-specific findings; limits.
+Threats to validity: model-based truth, few real units, single GPU family, C-MAPSS health index, synthetic crack data, thermal throttling.
+Conclusion and future work: particle-flow filters, DTW model assignment, multi-GPU, surrogate models.
+Venue options once results exist: PHM Society conference or International Journal of Prognostics and Health Management, IEEE PHM conference, or a parallel-computing venue if the GPU findings are the stronger part. Check each venue's deadlines and page limits yourself.
+B11. Final Checklist
+Novelty search repeated with the new terms in A5; Gordy and Juneja, Broadie et al., Oliva and Bertram, Gorospe et al. read in full.
+Data downloaded, checksummed, cited with NASA's citations.
+E1 passes; reference answers cached; E4 shows the coverage result.
+All core experiments re-run on the frozen commit; one script per figure.
+Every claim in the abstract is backed by a table or figure; the paper states that targets were hypotheses and that large fleets are virtual.

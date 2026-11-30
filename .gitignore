@@ -1,0 +1,32 @@
+# Python & C++ build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.exe
+*.o
+*.obj
+*.log
+
+# Raw & large dataset folders / archives
+11.+Randomized+Battery+Usage+Data+Set/
+3.+Milling/
+4.+Bearings/
+5.+Battery+Data+Set/
+6.+Turbofan+Engine+Degradation+Simulation+Data+Set/
+pf-fleet/data/
+pf-fleet/fleet/fleet_3000.json
+pf-fleet/fleet/fleet_10000.json
+pf-fleet/cpu/res_fleet_*.json
+pf-fleet/cpu/res_live_*.json
+*.zip
+*.7z
+*.rar
+*.mat
+*.tar
+*.gz
+*.npz
+
+# Temporary files
+**/tmp_*
+.DS_Store
+Thumbs.db
