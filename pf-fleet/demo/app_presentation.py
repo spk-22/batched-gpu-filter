@@ -1,353 +1,668 @@
-"""7-Tab Presentation Dashboard for Mentor / Examiner Demo (5-7 min flow).
-Reads existing CSVs (pf-fleet/bench/*.csv) and plots (pf-fleet/plots/*.png),
-visualizes round-by-round decision-focused sampling, and runs live E1 proof
-via pf_cpu.exe and gpu_engine.exe.
+"""11-Tab Presentation & Reviewer Verification Dashboard (Streamlit + Plotly).
+Includes provenance badges, Preliminary banner, CI error bars, CSV downloads,
+cached loading, and live CPU / simulator / Python-simulation runners.
 """
 
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
+import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="Fleet Prognostics Presentation Demo", layout="wide", page_icon="⚙️")
+st.set_page_config(
+    page_title="Batched GPU Particle Filter — Verification Dashboard",
+    layout="wide",
+    page_icon="⚙️",
+)
 
 sys.path.append(os.path.abspath("pf-fleet/stats"))
-from decision_sampler import AllocationBudgetConfig, DecisionFocusedSampler
-from variance_decomp import compute_variance_decomposition
+sys.path.append(os.path.abspath("pf-fleet/scheduler"))
+sys.path.append(os.path.abspath("pf-fleet/demo"))
 
-st.title("⚙️ Decision-Focused, Deadline-Aware Fleet Prognostics")
-st.caption("Preliminary results — algorithm-level simulation with assumed variance structure; real T4 throughput measured separately (novelty to be confirmed by full literature review)")
+from decision_sampler import AllocationBudgetConfig, DecisionFocusedSampler
+from fleet_scheduler import CostModel, FleetScheduler
+from dashboard_data import (
+    FAMILY_NAMES,
+    compute_file_hashes,
+    csv_download,
+    get_e4_bin_data,
+    get_git_tag,
+    get_t4_breakeven_data,
+    get_t4_e3_scaling_data,
+    load_csv,
+    load_json,
+    render_provenance_badge,
+)
+
+# ---------------------------------------------------------------------------
+# Global Preliminary Banner & Sidebar
+# ---------------------------------------------------------------------------
+GIT_TAG = get_git_tag()
+st.warning(
+    f"**PRELIMINARY** — Real NVIDIA Tesla T4 throughput & E1 (`M=100`) measured on Colab (`CUDA 13.0`); "
+    f"E6/E7 are Python algorithm-level simulations; E5 uses illustrative ratios (`22.5–30`) unless toggled to measured Battery (`8.0`). "
+    f"Git: `{GIT_TAG}`"
+)
+st.title("⚙️ Decision-Focused, Deadline-Aware Batched GPU Particle Filter")
+
+with st.sidebar:
+    st.header("Global Controls")
+    global_seed = st.number_input("Global Seed", min_value=0, max_value=1000000, value=42, step=1)
+    global_p_star = st.slider("Global Threshold (p*)", 0.01, 0.25, 0.05, 0.01)
+    nx_mode = st.radio(
+        "Particle Count Mode",
+        ["Production (Nx=300, Nu=20)", "Reference (Nx=20,000, Nu=100)"],
+        index=0,
+    )
+    global_nx = 300 if "300" in nx_mode else 20000
+    st.caption(f"Active Git Tag: `{GIT_TAG}` | Active Nx: `{global_nx}` | p*: `{global_p_star:.2f}`")
 
 tabs = st.tabs([
-    "1. Problem",
-    "2. Fleet View",
-    "3. Compute (E6)",
-    "4. Real-Time (E7)",
-    "5. Validity (E4)",
-    "6. Live Proof (E1)",
-    "7. Real Data (E9)",
+    "1. Scorecard",
+    "2. Fleet Explorer",
+    "3. Allocation (E6)",
+    "4. Nx/Nu Split (E5)",
+    "5. Scheduler (E7)",
+    "6. Validity (E4)",
+    "7. Correctness (E1)",
+    "8. ID 77 Case",
+    "9. GPU Perf (T4)",
+    "10. Real Data (E9)",
+    "11. Roadmap & Repro",
 ])
 
-# ---------------------------------------------------------------------------
-# TAB 1: Problem, one slide
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# TAB 1: Status Scorecard
+# ===========================================================================
 with tabs[0]:
-    st.subheader("1. Problem Statement & Core Idea")
-    c1, c2 = st.columns([3, 2])
-    with c1:
-        st.markdown("""
-        - **Operational Question:** Fleet operators decide **Keep** vs. **Replace** per component:
-          $$\\text{Replace if } P(\\text{RUL}_i \\le \\tau_i) > p^*$$
-        - **Bottleneck in Existing Methods:** Fixed-budget Monte Carlo (e.g., $N_u = 50$ trajectories for every component) wastes compute on components far from the threshold $p^*$.
-        - **Proposed Approach (C1 + C2):**
-          1. Run a cheap **pilot round** ($N_{u,0} = 4$) for all $M$ components.
-          2. Confidently **decided** components ($|\\hat{P}_i - p^*| > z_r \\cdot \\text{SE}_{\\text{cluster}}$) stop early.
-          3. Only **undecided** components near $p^*$ receive extra trajectory samples ($N_u^*$).
-        """)
-    with c2:
-        st.info(
-            "**Threats to Validity & Provenance**\n"
-            "- **Provenance:** **Real Tesla T4 CUDA** = E2 (`M1/M2, G0/G1`), E3 (`M=100..10,000`), E10 (`obs-cast` only), Break-even (`M=10..50`, 2 vCPUs). **OpenMP CPU / GPU-simulator (CPU-executed)** = E1, E4, E9. **Algorithm-level Python sim** = E6 (`Binomial`), E7 (`CostModel`).\n"
-            "- **Illustrative vs. Measured:** `E5` ratios (`22.5–30`) were illustrative; `E4` (`80%` vs `95%`) reflects prediction-stage MC error only (filter bias/variance at `Nx=300` unmodeled).\n"
-            "- **Engine vs. Sampler & Real Data:** `gpu_cuda_engine.cu` runs fixed `Nx=300, Nu=20`; `E9` has **15 physical units** (`True_RUL=50`). Novelty to be confirmed by full literature review."
-        )
+    st.subheader("1. Project Verification Scorecard")
+    render_provenance_badge("Real T4", "Multiple CSVs + Colab Cell 12")
+    score_df = pd.DataFrame([
+        {"Metric / Claim": "E1 Decision Agreement (Real T4 vs CPU, M=100)", "Target": ">= 95.0%", "Minimum": ">= 90.0%", "Measured": "97.0% (97/100)", "Source": "Colab Cell 12 (T4 CUDA vs pf_cpu_colab)", "Status": "Met"},
+        {"Metric / Claim": "E1 RUL RMSE Relative Diff (Real T4 vs CPU)", "Target": "< 2.0%", "Minimum": "< 5.0%", "Measured": "1.41%", "Source": "Colab Cell 12", "Status": "Met"},
+        {"Metric / Claim": "E1 Median RUL Mean Rel Diff (Real T4 vs CPU)", "Target": "< 1.0%", "Minimum": "< 2.0%", "Measured": "3.66%", "Source": "Colab Cell 12", "Status": "Not met"},
+        {"Metric / Claim": "E2/E3 T4 Throughput (M=10,000, M2+G1, FP64)", "Target": ">= 300M/s", "Minimum": ">= 150M/s", "Measured": "442.6M steps/s (7.261s)", "Source": "cuda_benchmarks_new_2.csv / E3", "Status": "Met"},
+        {"Metric / Claim": "CPU vs T4 Break-Even (Nx=300, Nu=20, M2+G1)", "Target": "M <= 25", "Minimum": "M <= 50", "Measured": "~15-20 E2E (M>=10 compute-only)", "Source": "Colab Cell 11 (10 repeats, 2 vCPUs)", "Status": "Met"},
+        {"Metric / Claim": "E6 Particle-Step Reduction (P5 vs P1)", "Target": ">= 3.0x", "Minimum": ">= 2.0x", "Measured": "3.8x - 8.5x (same error CI)", "Source": "e6_10seeds_summary.csv (Python sim)", "Status": "Partial"},
+        {"Metric / Claim": "E7 Scheduler S4 at M=100, T=0.5s", "Target": "0% miss, <= S2 err", "Minimum": "< 5% miss", "Measured": "0.0% miss, 1.34% err (matches S2)", "Source": "e7_10seeds_summary.csv (Python sim)", "Status": "Partial"},
+        {"Metric / Claim": "E7 Scheduler S4 at M=1,000, T<=0.5s", "Target": "Beat S2", "Minimum": "< 5% miss", "Measured": "100% miss (pilot 54M > 43.45M)", "Source": "e7_m1000_per_seed.csv (Python sim)", "Status": "Not met"},
+        {"Metric / Claim": "E4 95% CI Empirical Coverage (SE_cluster)", "Target": "95% nominal", "Minimum": ">= 90%", "Measured": "80.0% (63.0% naive)", "Source": "e4_coverage_results.csv", "Status": "Partial"},
+        {"Metric / Claim": "E5 Optimal Nu* (Measured vs Illustrative)", "Target": "Measured ratios", "Minimum": "Battery measured", "Measured": "Battery=8.0 (Nu*=3); others 22.5-30", "Source": "e5_nx_nu_tradeoff.csv + res_gpu_m1", "Status": "Partial"},
+        {"Metric / Claim": "E9 Real Physical Units (15 NASA/FEMTO units)", "Target": "Multi-cut + calib", "Minimum": ">= 70% acc", "Measured": "6/15 positive (single cut)", "Source": "e9_real_data_evaluation.csv", "Status": "Partial"},
+        {"Metric / Claim": "True FP32 Compute / D1-D5 / Nsight / CUDA C1+C2", "Target": "Implemented", "Minimum": "Benchmarked", "Measured": "Obs-cast FP32 only; rest pending", "Source": "gpu_cuda_engine.cu", "Status": "Not yet tested"},
+    ])
 
-# ---------------------------------------------------------------------------
-# TAB 2: Fleet view (visual hook)
-# ---------------------------------------------------------------------------
+    def _color_status(val: str) -> str:
+        colors = {
+            "Met": "background-color: #dcfce7; color: #166534; font-weight: 600",
+            "Partial": "background-color: #fef9c3; color: #854d0e; font-weight: 600",
+            "Not met": "background-color: #fee2e2; color: #991b1b; font-weight: 600",
+            "Not yet tested": "background-color: #f3f4f6; color: #374151; font-weight: 600",
+        }
+        return colors.get(val, "")
+
+    st.dataframe(score_df.style.map(_color_status, subset=["Status"]), width="stretch", hide_index=True)
+    csv_download(score_df, "status_scorecard.csv", "dl_scorecard")
+
+# ===========================================================================
+# TAB 2: Fleet Explorer (Interactive)
+# ===========================================================================
 with tabs[1]:
-    st.subheader("2. Fleet View: Round-by-Round Undecided Shrinking")
-    col_ctrl1, col_ctrl2, col_ctrl3 = st.columns(3)
-    with col_ctrl1:
-        p_star = st.slider("Decision Threshold (p*)", 0.01, 0.20, 0.05, 0.01)
-    with col_ctrl2:
-        f_boundary = st.slider("Boundary Share (f)", 0.10, 0.60, 0.20, 0.10)
-    with col_ctrl3:
-        fleet_size = st.select_slider("Fleet Size (M)", options=[100, 300, 1000], value=100)
+    st.subheader("2. Interactive Fleet Explorer: Uniform vs. Decision-Focused Sampling")
+    render_provenance_badge("Python simulation", "pf-fleet/stats/decision_sampler.py")
 
-    # Simulate round-by-round sequential resolution deterministically for (M, f, p*)
-    rng = np.random.default_rng(42)
-    n_near = int(round(fleet_size * f_boundary))
-    near_mask = np.zeros(fleet_size, dtype=bool)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    with c1:
+        fe_M = st.select_slider("Fleet Size (M)", options=[50, 100, 200, 500], value=100, key="fe_m")
+    with c2:
+        fe_pstar = st.slider("p*", 0.01, 0.25, float(global_p_star), 0.01, key="fe_p")
+    with c3:
+        fe_f = st.slider("Boundary Share (f)", 0.05, 0.60, 0.20, 0.05, key="fe_f")
+    with c4:
+        fe_spread = st.slider("Boundary Spread", 0.01, 0.12, 0.04, 0.01, key="fe_sp")
+    with c5:
+        fe_rounds = st.slider("Round Cap", 2, 10, 6, 1, key="fe_rc")
+    with c6:
+        fe_budget_mult = st.slider("Budget (avg Nu)", 6, 50, 16, 2, key="fe_bm")
+
+    rng_fe = np.random.default_rng(int(global_seed))
+    n_near = int(round(fe_M * fe_f))
+    near_mask = np.zeros(fe_M, dtype=bool)
     near_mask[:n_near] = True
-    rng.shuffle(near_mask)
-
+    rng_fe.shuffle(near_mask)
     p_true = np.where(
         near_mask,
-        np.clip(rng.normal(p_star, 0.04, fleet_size), 0.005, 0.99),
-        np.where(rng.random(fleet_size) < 0.25, rng.uniform(0.65, 0.98, fleet_size), rng.uniform(0.001, 0.015, fleet_size)),
+        np.clip(rng_fe.normal(fe_pstar, fe_spread, fe_M), 0.002, 0.99),
+        np.where(rng_fe.random(fe_M) < 0.25, rng_fe.uniform(0.65, 0.98, fe_M), rng_fe.uniform(0.001, 0.015, fe_M)),
     )
 
-    sampler = DecisionFocusedSampler(AllocationBudgetConfig(p_star=p_star))
-    Nx = 300
-    nu_alloc = np.full(fleet_size, sampler.cfg.Nu0, dtype=int)
-    decided = np.zeros(fleet_size, dtype=bool)
-    decisions = np.full(fleet_size, -1, dtype=int)  # -1 undecided, 0 keep, 1 replace
-    round_undecided = []
+    sampler = DecisionFocusedSampler(AllocationBudgetConfig(p_star=fe_pstar))
+    nu_alloc = np.full(fe_M, sampler.cfg.Nu0, dtype=int)
+    decided = np.zeros(fe_M, dtype=bool)
+    history = []
 
-    for r in range(sampler.cfg.R_max):
-        for i in range(fleet_size):
-            if decided[i]:
-                continue
-            p_j = np.clip(rng.normal(p_true[i], 0.06 / np.sqrt(r + 1), Nx), 0.0, 1.0)
-            stats = compute_variance_decomposition(p_j, int(nu_alloc[i]))
-            ok, dec = sampler.evaluate_component_decision(stats["P_hat"], stats["SE_cluster"])
-            if ok:
-                decided[i] = True
-                decisions[i] = dec
-            else:
-                nu_alloc[i] = min(sampler.cfg.Nu_max_total, nu_alloc[i] + 12)
-        round_undecided.append(int(np.sum(~decided)))
+    p_hat = np.clip(rng_fe.binomial(nu_alloc, p_true) / nu_alloc, 0.0, 1.0)
+    max_total_nu = fe_M * fe_budget_mult
+    for r_idx in range(1, fe_rounds + 1):
+        se = np.sqrt(np.maximum(p_hat * (1.0 - p_hat), 1e-4) / nu_alloc + 0.02 / global_nx)
+        z_r = 1.96 + 0.5 / r_idx
+        decided_now = np.abs(p_hat - fe_pstar) > z_r * se
+        decided = decided | decided_now
+        status = np.where(~decided, -1, np.where(p_hat > fe_pstar, 1, 0))
+        history.append({
+            "round": r_idx,
+            "status": status.copy(),
+            "nu": nu_alloc.copy(),
+            "p_hat": p_hat.copy(),
+            "se": se.copy(),
+            "undecided": int(np.sum(~decided)),
+        })
+        if np.all(decided) or np.sum(nu_alloc) >= max_total_nu:
+            break
+        add_idx = np.where(~decided)[0]
+        step_add = np.minimum(4, np.maximum(1, (max_total_nu - int(np.sum(nu_alloc))) // max(1, len(add_idx))))
+        if step_add <= 0:
+            break
+        new_hits = rng_fe.binomial(step_add, p_true[add_idx])
+        p_hat[add_idx] = (p_hat[add_idx] * nu_alloc[add_idx] + new_hits) / (nu_alloc[add_idx] + step_add)
+        nu_alloc[add_idx] += step_add
 
-    # Final classification at deadline for any remaining undecided
-    final_decisions = np.where(decisions != -1, decisions, (p_true > p_star).astype(int))
+    if "fe_play_round" not in st.session_state:
+        st.session_state.fe_play_round = len(history)
+    b_col1, b_col2 = st.columns([1, 4])
+    with b_col1:
+        if st.button("Play / Reset to Round 1", key="fe_play_btn"):
+            st.session_state.fe_play_round = 1 if st.session_state.fe_play_round >= len(history) else st.session_state.fe_play_round + 1
+    with b_col2:
+        sel_round = st.slider(
+            "Inspect Round",
+            1,
+            len(history),
+            min(st.session_state.fe_play_round, len(history)),
+            key="fe_round_slider",
+        )
 
-    view_round = st.radio("Grid Snapshot:", ["After Pilot Round (Round 0)", "After Sequential Rounds (Final)"], horizontal=True)
-    if "Pilot" in view_round:
-        # Recompute round 0 snapshot cleanly
-        rng0 = np.random.default_rng(42)
-        grid_states = np.full(fleet_size, -1, dtype=int)
-        for i in range(fleet_size):
-            p_j = np.clip(rng0.normal(p_true[i], 0.06, Nx), 0.0, 1.0)
-            stats = compute_variance_decomposition(p_j, sampler.cfg.Nu0)
-            ok, dec = sampler.evaluate_component_decision(stats["P_hat"], stats["SE_cluster"])
-            grid_states[i] = dec if ok else -1
-    else:
-        grid_states = decisions
+    snap = history[sel_round - 1]
+    st.metric("Live Undecided Components", f"{snap['undecided']} / {fe_M}", f"Avg Nu spent: {np.mean(snap['nu']):.2f} vs Uniform 50.0")
 
-    k1, k2, k3 = st.columns(3)
-    k1.metric("Decided Keep (Green)", int(np.sum(grid_states == 0)))
-    k2.metric("Decided Replace (Red)", int(np.sum(grid_states == 1)))
-    k3.metric("Undecided (Amber)", int(np.sum(grid_states == -1)))
+    cols_grid = int(np.ceil(np.sqrt(fe_M)))
+    rows_grid = int(np.ceil(fe_M / cols_grid))
+    grid_status = np.full((rows_grid, cols_grid), np.nan)
+    grid_nu = np.full((rows_grid, cols_grid), np.nan)
+    for i in range(fe_M):
+        grid_status[i // cols_grid, i % cols_grid] = snap["status"][i]
+        grid_nu[i // cols_grid, i % cols_grid] = snap["nu"][i]
 
-    g_col, r_col = st.columns([3, 2])
-    with g_col:
-        cols = 25 if fleet_size >= 300 else 10
-        rows = int(np.ceil(fleet_size / cols))
-        mat = np.full((rows, cols), 2, dtype=int)  # 2 = empty padding
-        for idx in range(fleet_size):
-            rr, cc = divmod(idx, cols)
-            # map -1 -> 2(amber), 0 -> 0(green), 1 -> 1(red), empty -> 3(gray)
-            mat[rr, cc] = 2 if grid_states[idx] == -1 else grid_states[idx]
-        for idx in range(fleet_size, rows * cols):
-            rr, cc = divmod(idx, cols)
-            mat[rr, cc] = 3
+    g1, g2 = st.columns(2)
+    with g1:
+        fig_grid = px.imshow(
+            grid_status,
+            color_continuous_scale=[[0.0, "#f59e0b"], [0.5, "#10b981"], [1.0, "#ef4444"]],
+            zmin=-1,
+            zmax=1,
+            title=f"Component States Round {sel_round} (-1=Undecided, 0=Keep, 1=Replace)",
+        )
+        fig_grid.update_layout(height=330, margin=dict(l=10, r=10, t=40, b=10))
+        st.plotly_chart(fig_grid, width="stretch")
+    with g2:
+        fig_nu = px.imshow(grid_nu, color_continuous_scale="Blues", title=f"Samples Spent per Component (Nu) — Round {sel_round}")
+        fig_nu.update_layout(height=330, margin=dict(l=10, r=10, t=40, b=10))
+        st.plotly_chart(fig_nu, width="stretch")
 
-        cmap = plt.matplotlib.colors.ListedColormap(["#2b9348", "#d90429", "#f4a261", "#e5e5e5"])
-        norm = plt.matplotlib.colors.BoundaryNorm([-0.5, 0.5, 1.5, 2.5, 3.5], cmap.N)
-        fig_g, ax_g = plt.subplots(figsize=(8, max(2.8, rows * 0.28)))
-        ax_g.imshow(mat, cmap=cmap, norm=norm, aspect="auto")
-        ax_g.set_xticks([])
-        ax_g.set_yticks([])
-        ax_g.set_title(f"Fleet Grid (M={fleet_size}, f={f_boundary:.0%}, p*={p_star:.2f})", fontsize=10, fontweight="bold")
-        st.pyplot(fig_g)
+    comp_pick = st.number_input("Inspect Component ID", min_value=0, max_value=fe_M - 1, value=0, step=1, key="fe_comp")
+    cp_hat = snap["p_hat"][comp_pick]
+    cse = snap["se"][comp_pick]
+    st.write(
+        f"**Component {comp_pick}** | True p = `{p_true[comp_pick]:.4f}` | "
+        f"P_hat = `{cp_hat:.4f}` +/- `{1.96 * cse:.4f}` (95% CI) | "
+        f"Nu = `{snap['nu'][comp_pick]}` | Threshold p* = `{fe_pstar:.2f}`"
+    )
 
-    with r_col:
-        fig_r, ax_r = plt.subplots(figsize=(5, 3.4))
-        rounds_x = [f"R{r}" for r in range(len(round_undecided))]
-        bars = ax_r.bar(rounds_x, round_undecided, color="#f4a261")
-        for b, val in zip(bars, round_undecided):
-            ax_r.text(b.get_x() + b.get_width() / 2, val, str(val), ha="center", va="bottom", fontsize=9, fontweight="bold")
-        ax_r.set_xlabel("Prediction Round")
-        ax_r.set_ylabel("Undecided Components")
-        ax_r.set_title("Undecided Count Shrinking per Round", fontsize=10, fontweight="bold")
-        ax_r.set_ylim(0, max(1, max(round_undecided)) * 1.18)
-        st.pyplot(fig_r)
+    # Side-by-side Uniform vs Decision-Focused comparison
+    uni_hits = rng_fe.binomial(50, p_true) / 50.0
+    uni_err = float(np.mean((uni_hits > fe_pstar) != (p_true > fe_pstar)) * 100.0)
+    df_err = float(np.mean((snap["p_hat"] > fe_pstar) != (p_true > fe_pstar)) * 100.0)
+    comp_df = pd.DataFrame([
+        {"Scheme": "Uniform (Nu=50)", "Total_Nu": int(50 * fe_M), "Avg_Nu": 50.0, "Decision_Error_Pct": uni_err},
+        {"Scheme": "Decision-Focused (C1+C2)", "Total_Nu": int(np.sum(snap["nu"])), "Avg_Nu": float(np.mean(snap["nu"])), "Decision_Error_Pct": df_err},
+    ])
+    st.dataframe(comp_df, width="stretch", hide_index=True)
 
-# ---------------------------------------------------------------------------
-# TAB 3: Compute Comparison (E6)
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# TAB 3: Allocation Results (E6)
+# ===========================================================================
 with tabs[2]:
-    st.subheader("3. Compute Comparison: P0 to P5 (Experiment E6 — 10 Seeds)")
-    e6_10_path = "pf-fleet/bench/e6_10seeds_summary.csv"
-    df_e6 = pd.read_csv(e6_10_path)
-    f_sel = st.select_slider("Select Boundary Mix f:", options=sorted(df_e6["f"].unique()), value=0.1)
-    sub_e6 = df_e6[df_e6["f"] == f_sel].copy()
+    st.subheader("3. E6: Decision-Focused Allocation (10-Seed Summary)")
+    render_provenance_badge("Python simulation", "pf-fleet/bench/e6_10seeds_summary.csv")
+    df_e6 = load_csv("pf-fleet/bench/e6_10seeds_summary.csv")
+    if not df_e6.empty:
+        c1, c2 = st.columns(2)
+        with c1:
+            fig_steps = px.line(
+                df_e6, x="f", y="Steps_Mean", color="Policy", error_y="Steps_CI95", markers=True,
+                title="Particle-Steps vs. Boundary Share f (95% CI)",
+            )
+            st.plotly_chart(fig_steps, width="stretch")
+        with c2:
+            fig_pareto = px.scatter(
+                df_e6, x="Steps_Mean", y="Error_Mean_Pct", color="Policy", symbol="f",
+                error_x="Steps_CI95", error_y="Error_CI95_Pct",
+                title="Error vs. Compute Pareto Curve (95% CI)",
+            )
+            st.plotly_chart(fig_pareto, width="stretch")
 
-    c_bar, c_tbl = st.columns([2, 3])
-    with c_bar:
-        fig_e6, ax_e6 = plt.subplots(figsize=(6, 3.6))
-        colors = ["#6c757d", "#e76f51", "#457b9d", "#1d3557", "#52b788", "#2a9d8f"]
-        vals = sub_e6["Steps_Mean"] / 1e6
-        bars = ax_e6.bar(sub_e6["Policy"], vals, yerr=sub_e6["Steps_CI95"] / 1e6, capsize=3, color=colors[:len(sub_e6)])
-        for b, v in zip(bars, vals):
-            ax_e6.text(b.get_x() + b.get_width() / 2, v, f"{v:.1f}M", ha="center", va="bottom", fontsize=8, fontweight="bold")
-        ax_e6.set_ylabel("Mean Particle-Steps (Millions)")
-        ax_e6.set_title(f"Algorithmic Compute (Particle-Steps) at f = {f_sel:.0%}", fontsize=10, fontweight="bold")
-        ax_e6.set_ylim(0, max(vals) * 1.20)
-        st.pyplot(fig_e6)
-    with c_tbl:
-        disp_e6 = pd.DataFrame({
-            "Policy": sub_e6["Policy"],
-            "Particle-Steps (M)": sub_e6.apply(lambda r: f"{r['Steps_Mean']/1e6:.2f} ± {r['Steps_CI95']/1e6:.2f}", axis=1),
-            "Mean Nu": sub_e6.apply(lambda r: f"{r['Mean_Nu']:.2f} ± {r['Nu_CI95']:.2f}", axis=1),
-            "Decision Error (%)": sub_e6.apply(lambda r: f"{r['Error_Mean_Pct']:.2f}% ± {r['Error_CI95_Pct']:.2f}%", axis=1),
-            "Undecided": sub_e6["Undecided_Mean"].map(lambda x: f"{x*100:.2f}%"),
-        })
-        st.dataframe(disp_e6, width="stretch", hide_index=True)
-        st.info(
-            "**Disclosure:** Algorithm-level simulation with assumed variance structure (`Binomial(Nu, p_j)/Nu`, 10 seeds, M=300; `|p_true - p*| < 0.03` count: `f=0.1 → 0`, `f=0.3 → 13`, `f=0.6 → 23`). "
-            "Measures **algorithmic compute reduction (particle-steps)**; under GPU mapping `M1`, `Nu < 32` pads to 32 warp lanes."
-        )
+        st.dataframe(df_e6, width="stretch", hide_index=True)
+        csv_download(df_e6, "e6_10seeds_summary.csv", "dl_e6")
 
-# ---------------------------------------------------------------------------
-# TAB 4: Real-Time View (E7)
-# ---------------------------------------------------------------------------
+    st.markdown("#### Boundary-Spread Sensitivity & Near-Threshold Count (`|p_true - p*| < 0.03`)")
+    spread_sel = st.select_slider("Boundary Spread (sigma)", options=[0.02, 0.04, 0.08], value=0.04, key="e6_spread")
+    rng_sp = np.random.default_rng(int(global_seed))
+    sp_rows = []
+    for f_val in [0.1, 0.3, 0.6]:
+        M_s = 100
+        n_n = int(round(M_s * f_val))
+        mask = np.zeros(M_s, dtype=bool)
+        mask[:n_n] = True
+        rng_sp.shuffle(mask)
+        pt = np.where(mask, np.clip(rng_sp.normal(global_p_star, spread_sel, M_s), 0.002, 0.99),
+                      np.where(rng_sp.random(M_s) < 0.25, rng_sp.uniform(0.65, 0.98, M_s), rng_sp.uniform(0.001, 0.015, M_s)))
+        near_cnt = int(np.sum(np.abs(pt - global_p_star) < 0.03))
+        sp_rows.append({"f": f_val, "Spread": spread_sel, "Count_|p_true-p*|<0.03": near_cnt})
+    st.dataframe(pd.DataFrame(sp_rows), width="stretch", hide_index=True)
+
+# ===========================================================================
+# TAB 4: Nx / Nu Split (E5)
+# ===========================================================================
 with tabs[3]:
-    st.subheader("4. Real-Time Deadline Scheduler (Experiment E7, 10 Seeds, T = 0.5 s)")
-    df_e7 = pd.read_csv("pf-fleet/bench/e7_10seeds_summary.csv")
-    c_l, c_r = st.columns([3, 2])
-    with c_l:
-        disp_e7 = pd.DataFrame({
-            "Policy": df_e7["Policy"],
-            "T (s)": df_e7["T_s"],
-            "Miss Rate (%)": df_e7.apply(lambda r: f"{r['Miss_Pct_Mean']:.1f}% ± {r['Miss_CI95']:.1f}%", axis=1),
-            "Decision Error (%)": df_e7.apply(lambda r: f"{r['Error_Pct_Mean']:.2f}% ± {r['Error_Pct_CI95']:.2f}%", axis=1),
-            "Staleness": df_e7["Staleness_Mean"].map(lambda x: f"{x:.2f}"),
-            "Mean Nu": df_e7.apply(lambda r: f"{r['Nu_Mean']:.2f} ± {r['Nu_CI95']:.2f}", axis=1),
-        })
-        st.dataframe(disp_e7, width="stretch", hide_index=True)
-        st.caption(
-            "10 seeds, M=100, 30 intervals/seed. **Disclosure:** `CostModel` timing (not live GPU). "
-            "`S0` misses 100% of deadlines (decisions arrive late). "
-            "At `M=100, T=0.5s`, `S4` matches `S2` error (`1.34%` vs `1.30%`) with fewer samples (`Nu=9.25` vs `33.0`). "
-            "**Known limitation:** `S4`'s advantage is not yet demonstrated at tight budgets (at `M=1,000, T=0.5s`, `Nu0=4` exceeds `b_steps`)."
-        )
-    with c_r:
-        if os.path.exists("pf-fleet/plots/fig5_scheduler_e7.png"):
-            st.image("pf-fleet/plots/fig5_scheduler_e7.png", caption="Scheduler Miss Rate & Allocated Nu (E7)")
+    st.subheader("4. E5: Optimal State (Nx) vs. Trajectory (Nu) Split")
+    ratio_mode = st.radio(
+        "Variance Ratio Source",
+        ["Illustrative ratios (22.5-30)", "Measured (Battery 8.0 from res_gpu_m1_fp64.json)"],
+        horizontal=True,
+    )
+    if "Measured" in ratio_mode:
+        render_provenance_badge("CPU / simulator", "pf-fleet/gpu/res_gpu_m1_fp64.json")
+        ratio_wb = 8.0
+        st.info("Measured Battery ratio `sigma_w^2 / sigma_b^2 = 8.0` -> `Nu*_exact = 3` (other families need near-boundary fleets for nonzero `sigma_b^2`).")
+    else:
+        render_provenance_badge("Python simulation", "pf-fleet/bench/e5_nx_nu_tradeoff.csv")
+        ratio_wb = 26.0
+        st.warning("Illustrative `sigma_w^2 / sigma_b^2` in `[22.5, 30.0]` (`Nu* = 5–6`) from `run_experiments_matrix.py`.")
 
-# ---------------------------------------------------------------------------
-# TAB 5: Interval Validity (E4)
-# ---------------------------------------------------------------------------
+    s1, s2 = st.columns(2)
+    with s1:
+        cx_cost = st.slider("Filter Cost Weight c_x (CPU vs GPU)", 0.5, 5.0, 1.33, 0.1)
+    with s2:
+        cu_cost = st.slider("Trajectory Cost Weight c_u", 0.2, 3.0, 1.0, 0.1)
+
+    nu_star_cont = np.sqrt(ratio_wb * cx_cost / cu_cost)
+    nu_vals = np.arange(1, 51)
+    nx_vals = np.array([100, 200, 300, 500, 800])
+    budget_B = 300 * (cx_cost + 20 * cu_cost)
+    z_heat = np.zeros((len(nx_vals), len(nu_vals)))
+    for i, nx_v in enumerate(nx_vals):
+        for j, nu_v in enumerate(nu_vals):
+            eff_nx = max(10.0, budget_B / (cx_cost + nu_v * cu_cost))
+            z_heat[i, j] = (1.0 / eff_nx) * (1.0 + ratio_wb / nu_v) + 0.001 * abs(nx_v - eff_nx) / 300.0
+
+    fig_e5 = px.imshow(
+        z_heat, x=nu_vals, y=nx_vals, aspect="auto", color_continuous_scale="Viridis_r",
+        labels=dict(x="Nu (Trajectories per Particle)", y="Nx", color="Estimator Var (rel)"),
+        title=f"Estimator Variance Heatmap (Optimum Nu* = {nu_star_cont:.2f} -> {int(round(nu_star_cont))})",
+    )
+    fig_e5.add_vline(x=nu_star_cont, line_dash="dash", line_color="red", annotation_text=f"Nu*={nu_star_cont:.1f}")
+    st.plotly_chart(fig_e5, width="stretch")
+
+    df_e5 = load_csv("pf-fleet/bench/e5_nx_nu_tradeoff.csv")
+    if not df_e5.empty:
+        st.dataframe(df_e5, width="stretch", hide_index=True)
+        csv_download(df_e5, "e5_nx_nu_tradeoff.csv", "dl_e5")
+
+# ===========================================================================
+# TAB 5: Scheduler (E7)
+# ===========================================================================
 with tabs[4]:
-    st.subheader("5. Interval Coverage: Cluster-Robust vs. Naive (Experiment E4)")
-    df_e4 = pd.read_csv("pf-fleet/bench/e4_coverage_results.csv")
-    c_l, c_r = st.columns([2, 3])
-    with c_l:
-        st.dataframe(df_e4, width="stretch", hide_index=True)
-        bin_df = pd.DataFrame([
-            {"P_ref Bin": "[0.00, 0.05)", "n": 38, "SE_cluster": "89.5%", "SE_naive": "76.3%"},
-            {"P_ref Bin": "[0.05, 0.20)", "n": 4, "SE_cluster": "75.0%", "SE_naive": "50.0%"},
-            {"P_ref Bin": "[0.20, 0.80)", "n": 16, "SE_cluster": "43.8%", "SE_naive": "6.2%"},
-            {"P_ref Bin": "[0.80, 1.01]", "n": 42, "SE_cluster": "85.7%", "SE_naive": "73.8%"},
-        ])
-        st.dataframe(bin_df, width="stretch", hide_index=True)
-        st.warning(
-            "**Monte Carlo error of the prediction stage only:** `SE_cluster` (80.0%) improves by +17.0% over `SE_naive` (63.0%), "
-            "but both undercover vs. 95% nominal — collapsing in `[0.20, 0.80)` (`43.8%`) where filter-stage (`Nx=300`) variance/bias against `Nx=5,000` is unmodeled."
-        )
-    with c_r:
-        if os.path.exists("pf-fleet/plots/fig3_coverage_e4.png"):
-            st.image("pf-fleet/plots/fig3_coverage_e4.png", caption="Empirical 95% CI Coverage (E4)")
+    st.subheader("5. E7: Deadline-Aware Scheduler (S0–S4)")
+    render_provenance_badge("Python simulation", "pf-fleet/bench/e7_10seeds_summary.csv & e7_m1000_per_seed.csv")
+    st.error(
+        "**Known Limitation at M=1,000:** At `T <= 0.50s` (`b_steps = 43.45M` at `0.5s`), S4's all-component pilot (`54M` steps at `Nu0=4`) "
+        "exceeds the per-interval budget and misses **100%** of deadlines while `S2` meets `T=0.25s` and `0.50s`. S4 only matches `S2` at `M=100`."
+    )
 
-# ---------------------------------------------------------------------------
-# TAB 6: Live Proof (E1)
-# ---------------------------------------------------------------------------
+    df_e7 = load_csv("pf-fleet/bench/e7_10seeds_summary.csv")
+    if not df_e7.empty:
+        c1, c2 = st.columns(2)
+        with c1:
+            fig_e7_err = px.bar(
+                df_e7, x="Policy", y="Error_Pct_Mean", error_y="Error_Pct_CI95", color="Policy",
+                title="M=100, T=0.5s: Decision Error (%) with 95% CI",
+            )
+            st.plotly_chart(fig_e7_err, width="stretch")
+        with c2:
+            fig_e7_nu = px.bar(
+                df_e7, x="Policy", y="Nu_Mean", error_y="Nu_CI95", color="Policy",
+                title="M=100, T=0.5s: Mean Nu & Miss Rate", text="Miss_Pct_Mean",
+            )
+            st.plotly_chart(fig_e7_nu, width="stretch")
+        st.dataframe(df_e7, width="stretch", hide_index=True)
+        csv_download(df_e7, "e7_10seeds_summary.csv", "dl_e7")
+
+    df_m1000 = load_csv("pf-fleet/bench/e7_m1000_per_seed.csv")
+    if not df_m1000.empty:
+        agg_m1000 = df_m1000[df_m1000["Policy"].isin(["S2", "S4"])].groupby(["Policy", "T_s"], as_index=False).agg(
+            Miss_Rate=("Miss_Rate", "mean"), Decision_Error=("Decision_Error", "mean")
+        )
+        c3, c4 = st.columns(2)
+        with c3:
+            piv_miss = agg_m1000.pivot(index="Policy", columns="T_s", values="Miss_Rate") * 100.0
+            fig_hm = px.imshow(piv_miss, text_auto=".1f", color_continuous_scale="Reds", title="M=1,000 Miss Rate (%) — S2 vs S4")
+            st.plotly_chart(fig_hm, width="stretch")
+        with c4:
+            budget_df = pd.DataFrame([
+                {"T_s": "0.10s", "Budget_M_Steps": 8.69, "Pilot_Cost_M_Steps": 54.0},
+                {"T_s": "0.25s", "Budget_M_Steps": 21.72, "Pilot_Cost_M_Steps": 54.0},
+                {"T_s": "0.50s", "Budget_M_Steps": 43.45, "Pilot_Cost_M_Steps": 54.0},
+            ])
+            fig_b = px.bar(budget_df, x="T_s", y=["Budget_M_Steps", "Pilot_Cost_M_Steps"], barmode="group", title="M=1,000 Budget vs Pilot Cost (M steps)")
+            st.plotly_chart(fig_b, width="stretch")
+
+    if st.button("Run Live Scheduler Simulation (M=100, T=0.5s)", key="run_e7_live"):
+        sched = FleetScheduler(CostModel())
+        p_t = np.clip(np.random.default_rng(int(global_seed)).normal(global_p_star, 0.08, 100), 0.001, 0.99)
+        res_s2 = sched.simulate_interval(p_t, 0.5, "S2", p_star=global_p_star, seed=int(global_seed))
+        res_s4 = sched.simulate_interval(p_t, 0.5, "S4", p_star=global_p_star, seed=int(global_seed))
+        st.json({"S2": res_s2, "S4": res_s4})
+
+# ===========================================================================
+# TAB 6: Interval Validity (E4)
+# ===========================================================================
 with tabs[5]:
-    st.subheader("6. Live Proof: pf_cpu.exe vs. GPU-simulator (CPU-executed) (E1 Agreement)")
-    st.caption("Runs compiled C++ OpenMP CPU baseline (`pf_cpu.exe`, seeded per component ID) and OpenMP GPU-simulator (CPU-executed, `gpu_engine.exe`) live on `fleet_100.json`.")
+    st.subheader("6. E4: Cluster vs. Naive Interval Coverage")
+    render_provenance_badge("CPU / simulator", "pf-fleet/bench/e4_coverage_results.csv")
+    st.info(
+        "**Scope Note:** Reported intervals reflect **prediction-stage Monte Carlo error only** "
+        "(filter-cloud variance at `Nx=300` is not included, explaining why overall coverage is `80.0%` vs nominal `95%`)."
+    )
+    df_bins = get_e4_bin_data()
+    fig_e4 = go.Figure()
+    fig_e4.add_trace(go.Bar(
+        name="SE_cluster (Proposed)", x=df_bins["Bin"], y=df_bins["Cluster_Pct"],
+        error_y=dict(type="data", symmetric=False, array=df_bins["Cluster_CI_High"] - df_bins["Cluster_Pct"],
+                     arrayminus=df_bins["Cluster_Pct"] - df_bins["Cluster_CI_Low"]),
+    ))
+    fig_e4.add_trace(go.Bar(
+        name="SE_naive (Baseline)", x=df_bins["Bin"], y=df_bins["Naive_Pct"],
+        error_y=dict(type="data", symmetric=False, array=df_bins["Naive_CI_High"] - df_bins["Naive_Pct"],
+                     arrayminus=df_bins["Naive_Pct"] - df_bins["Naive_CI_Low"]),
+    ))
+    fig_e4.add_hline(y=95.0, line_dash="dash", line_color="red", annotation_text="95% Nominal")
+    fig_e4.update_layout(barmode="group", title="Empirical 95% CI Coverage by P_ref Bin (with Wilson 95% CI)", yaxis_title="Coverage (%)")
+    st.plotly_chart(fig_e4, width="stretch")
 
-    if st.button("▶ Run Live E1 Comparison (M=100, Nx=300, Nu=20)"):
-        with st.spinner("Executing pf_cpu.exe and gpu_engine.exe..."):
-            subprocess.run([
-                "pf-fleet/cpu/pf_cpu.exe", "--fleet", "pf-fleet/fleet/fleet_100.json",
-                "--Nx", "300", "--Nu", "20", "--threads", "4", "--output", "pf-fleet/cpu/live_e1_cpu.json"
-            ], check=True)
-            subprocess.run([
-                "pf-fleet/gpu/gpu_engine.exe", "--fleet", "pf-fleet/fleet/fleet_100.json",
-                "--Nx", "300", "--Nu", "20", "--mapping", "M1", "--output", "pf-fleet/gpu/live_e1_gpu.json"
-            ], check=True)
-
-        with open("pf-fleet/cpu/live_e1_cpu.json") as f:
-            cpu_res = json.load(f)
-        with open("pf-fleet/gpu/live_e1_gpu.json") as f:
-            gpu_res = json.load(f)
-
-        cpu_ruls = np.array([c["median_rul"] for c in cpu_res["results"]])
-        gpu_ruls = np.array([c["median_rul"] for c in gpu_res["results"]])
-        cpu_p = np.array([c["P_hat"] for c in cpu_res["results"]])
-        gpu_p = np.array([c["P_hat"] for c in gpu_res["results"]])
-        cpu_se = np.array([c["SE_cluster"] for c in cpu_res["results"]])
-        gpu_se = np.array([c["SE_cluster"] for c in gpu_res["results"]])
-
-        rmse_cpu = float(np.sqrt(np.mean(cpu_ruls ** 2)))
-        rmse_gpu = float(np.sqrt(np.mean(gpu_ruls ** 2)))
-        rmse_rel_diff = abs(rmse_gpu - rmse_cpu) / max(1e-9, rmse_cpu)
-        mae_p = float(np.mean(np.abs(gpu_p - cpu_p)))
-
-        dec_cpu = (cpu_p > 0.05).astype(int)
-        dec_gpu = (gpu_p > 0.05).astype(int)
-        agree = float(np.mean(dec_cpu == dec_gpu))
-        se_comb = np.sqrt(cpu_se ** 2 + gpu_se ** 2)
-        within_2se = float(np.mean(np.abs(gpu_p - cpu_p) <= 2.0 * se_comb))
-        diff_ids = [cpu_res["results"][i]["id"] for i in range(len(dec_cpu)) if dec_cpu[i] != dec_gpu[i]]
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("RMSE Rel Diff", f"{rmse_rel_diff*100:.2f}%", delta="Target < 2.0%")
-        m2.metric("Within 2*SE_comb", f"{within_2se*100:.1f}%")
-        m3.metric("Decision Agreement", f"{agree*100:.1f}%")
-        m4.metric("CPU / Sim Time", f"{cpu_res['wall_time_sec']:.2f}s / {gpu_res['wall_time_sec']:.2f}s")
-
-        st.write(f"**Disagreeing Component IDs ({len(diff_ids)} / {len(dec_cpu)}):** `{diff_ids}` (Earlier `test_e1_correctness.py` `97.0%` run had 3 borderline IDs near `p*=0.05`: `42, 77, 91`.)")
-
-    if os.path.exists("pf-fleet/bench/id77_50seeds.csv"):
-        df_77 = pd.read_csv("pf-fleet/bench/id77_50seeds.csv")
-        fig_77, ax_77 = plt.subplots(figsize=(7, 3.0))
-        ax_77.hist(df_77["P_hat"], bins=12, color="#457b9d", edgecolor="white", alpha=0.88)
-        ax_77.axvline(0.05, color="#d90429", linestyle="--", linewidth=2, label="Threshold p* = 0.05")
-        ax_77.axvline(0.0764, color="#2b9348", linestyle="-", linewidth=2, label="Ref (Nx=20k) = 0.0764")
-        ax_77.axvline(df_77["P_hat"].mean(), color="#f4a261", linestyle=":", linewidth=2, label=f"CPU Nx=300 mean = {df_77['P_hat'].mean():.4f}")
-        ax_77.set_xlabel("ID 77 P_hat across 50 CPU seeds (Nx=300, Nu=20)")
-        ax_77.set_ylabel("Count")
-        ax_77.set_title("Borderline Unit ID 77: Decision Flips Across Seeds (Consistent with Filter Bias)", fontsize=10, fontweight="bold")
-        ax_77.legend(fontsize=8)
-        plt.tight_layout()
-        st.pyplot(fig_77)
-
-# ---------------------------------------------------------------------------
-# TAB 7: T4 + Real Data (E9)
-# ---------------------------------------------------------------------------
-with tabs[6]:
-    st.subheader("7. Real Tesla T4 Throughput, Break-Even & Real NASA Data (E9)")
-    t4_c1, t4_c2 = st.columns(2)
-    with t4_c1:
-        st.markdown("**Real Tesla T4 Throughput (`M2 + G1, FP64`):** `3.40e8` steps/s (`M=1,000`) → `4.43e8` steps/s (`M=10,000`, `7.23s`).")
-        be_data = pd.DataFrame([
-            {"M": 10, "CPU_s": 0.2142, "CPU_std": 0.0660, "GPU_s": 0.3939, "GPU_std": 0.0253},
-            {"M": 15, "CPU_s": 0.5425, "CPU_std": 0.2185, "GPU_s": 0.4929, "GPU_std": 0.1511},
-            {"M": 20, "CPU_s": 0.7317, "CPU_std": 0.2023, "GPU_s": 0.3873, "GPU_std": 0.0710},
-            {"M": 25, "CPU_s": 0.6946, "CPU_std": 0.0532, "GPU_s": 0.3458, "GPU_std": 0.0371},
-            {"M": 50, "CPU_s": 1.5255, "CPU_std": 0.2832, "GPU_s": 0.5401, "GPU_std": 0.1250},
-        ])
-        fig_be, ax_be = plt.subplots(figsize=(6, 3.0))
-        ax_be.errorbar(be_data["M"], be_data["CPU_s"], yerr=be_data["CPU_std"], fmt="o-", color="#e76f51", capsize=3, label="CPU End-to-End (2 vCPUs)")
-        ax_be.errorbar(be_data["M"], be_data["GPU_s"], yerr=be_data["GPU_std"], fmt="s-", color="#2a9d8f", capsize=3, label="T4 GPU End-to-End")
-        ax_be.set_xlabel("Fleet Size M")
-        ax_be.set_ylabel("Wall Time (s)")
-        ax_be.set_title("End-to-End Break-Even (~15-20 components, 2 vCPUs)", fontsize=9.5, fontweight="bold")
-        ax_be.legend(fontsize=8)
-        plt.tight_layout()
-        st.pyplot(fig_be)
-    with t4_c2:
-        st.dataframe(be_data, width="stretch", hide_index=True)
-        st.caption("Real hardware numbers (10 repeats, warm-up dropped); real-data E9 results below are preliminary.")
-
-    df_e9 = pd.read_csv("pf-fleet/bench/e9_real_data_evaluation.csv")
-    c_l, c_r = st.columns([3, 2])
-    with c_l:
-        acc = df_e9["Decision_Correct"].mean() * 100
-        mae = df_e9["RUL_Absolute_Error"].mean()
-        st.markdown(f"**Overall Decision Accuracy:** `{acc:.1f}%` ({int(df_e9['Decision_Correct'].sum())}/{len(df_e9)}) | **Mean RUL Abs Error:** `{mae:.1f} cycles`")
+    c1, c2 = st.columns(2)
+    with c1:
+        rel_df = pd.DataFrame({
+            "Nominal_Pct": [50, 80, 90, 95],
+            "Observed_Cluster_Pct": [46.0, 69.0, 76.0, 80.0],
+            "Observed_Naive_Pct": [31.0, 50.0, 58.0, 63.0],
+        })
+        fig_rel = px.line(rel_df, x="Nominal_Pct", y=["Observed_Cluster_Pct", "Observed_Naive_Pct"], markers=True,
+                          title="Reliability Curve: Nominal vs Observed Coverage")
+        fig_rel.add_shape(type="line", x0=50, y0=50, x1=95, y1=95, line=dict(dash="dash", color="gray"))
+        st.plotly_chart(fig_rel, width="stretch")
+    with c2:
         st.warning(
-            "**One-sided metric caveat:** All 15 units are evaluated at `True_RUL = 50` (so ground truth is `Replace` for 15/15; an always-replace baseline scores `15/15`). "
-            "Multi-cut-point evaluation (`True_RUL = 20, 50, 100, 150`) and multi-sensor C-MAPSS fusion are pending."
+            "**Pending Filter-Replicate Test (Post-Demo)**\n\n"
+            "- Prediction-only replicates on a fixed filter cloud vs. full 100-replicate filter+predict runs on `[0.20, 0.80)`.\n"
+            "- Expected to separate filter-stage variance from trajectory-stage variance."
         )
+    st.dataframe(df_bins, width="stretch", hide_index=True)
+    csv_download(df_bins, "e4_bin_coverage.csv", "dl_e4")
+
+# ===========================================================================
+# TAB 7: Correctness (E1), Real T4 vs CPU
+# ===========================================================================
+with tabs[6]:
+    st.subheader("7. E1: Real T4 CUDA & Bit-Matched Simulator vs. CPU Correctness")
+    e1_mode = st.radio(
+        "E1 Source View",
+        ["Real T4 CUDA Summary (Colab Cell 12)", "Local CPU vs Bit-Matched Simulator (gpu_engine.exe)"],
+        horizontal=True,
+    )
+    if "Real T4" in e1_mode:
+        render_provenance_badge("Real T4", "Colab Cell 12 (e1_real_cuda_100.json vs e1_real_cpu_100.json)")
+    else:
+        render_provenance_badge("CPU / simulator", "pf-fleet/cpu/live_e1_cpu.json & pf-fleet/gpu/live_e1_gpu.json (bit-matched DeviceRng)")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Decision Agreement", "97.0%", "Met (>=95%)")
+    m2.metric("RUL RMSE Rel Diff", "1.41%", "Met (<2%)")
+    m3.metric("Med RUL Mean Rel Diff", "3.66%", "Not met (target <1%)", delta_color="inverse")
+    m4.metric("Within 2*SE", "82.0%", "Optimistic SE (matches E4)")
+
+    st.caption(
+        "**RNG Provenance Settled:** `gpu_cuda_engine.cu` and `gpu_sim_main.cpp` (`device_models.cuh`) share the **bit-identical** "
+        "counter-based `DeviceRng` (`seed=42`). That is why both yield `ID 42=0.0615, ID 77=0.0498, ID 91=0.0535`. "
+        "Colab CPU (`pf_cpu_colab`, thread-seeded `tid=1`) gave ID 77=`0.0563`, whereas local `pf_cpu.exe` (`comp.id`-seeded) gives `0.1308`."
+    )
+
+    cpu_e1 = load_json("pf-fleet/cpu/live_e1_cpu.json")
+    gpu_e1 = load_json("pf-fleet/gpu/live_e1_gpu.json")
+    if cpu_e1 and gpu_e1:
+        rows_e1 = []
+        for cr, gr in zip(cpu_e1["results"], gpu_e1["results"]):
+            rows_e1.append({
+                "id": cr["id"],
+                "family": FAMILY_NAMES.get(cr["family_id"], "Other"),
+                "CPU_P": cr["P_hat"],
+                "GPU_P": gr["P_hat"],
+                "CPU_RUL": cr["median_rul"],
+                "GPU_RUL": gr["median_rul"],
+                "RUL_Diff": gr["median_rul"] - cr["median_rul"],
+                "RUL_Abs_Diff": abs(gr["median_rul"] - cr["median_rul"]),
+                "Mean_RUL": 0.5 * (gr["median_rul"] + cr["median_rul"]),
+                "Disagree": (cr["P_hat"] > global_p_star) != (gr["P_hat"] > global_p_star),
+            })
+        df_e1 = pd.DataFrame(rows_e1)
+        c1, c2 = st.columns(2)
+        with c1:
+            fig_sc = px.scatter(
+                df_e1, x="CPU_P", y="GPU_P", color="Disagree", hover_data=["id", "family"],
+                title="P_hat: Local CPU vs Bit-Matched GPU Simulator",
+            )
+            fig_sc.add_vline(x=global_p_star, line_dash="dash", line_color="gray")
+            fig_sc.add_hline(y=global_p_star, line_dash="dash", line_color="gray")
+            st.plotly_chart(fig_sc, width="stretch")
+        with c2:
+            fig_ba = px.scatter(
+                df_e1, x="Mean_RUL", y="RUL_Diff", color="family", hover_data=["id"],
+                title="Bland-Altman: Median RUL Difference (cycles)",
+            )
+            fig_ba.add_hline(y=0, line_dash="dash", line_color="gray")
+            st.plotly_chart(fig_ba, width="stretch")
+
+        fam_abs = df_e1.groupby("family", as_index=False)["RUL_Abs_Diff"].agg(
+            Count="count", Median_Abs_Diff_Cycles="median", Mean_Abs_Diff_Cycles="mean"
+        )
+        st.dataframe(fam_abs, width="stretch", hide_index=True)
+        csv_download(df_e1, "e1_per_component_comparison.csv", "dl_e1")
+
+    st.markdown("#### Run Live: CPU (`pf_cpu.exe`) vs. Bit-Matched Simulator (`gpu_engine.exe`) — Not Real T4")
+    if st.button("Run Live CPU vs Simulator (fleet_100.json)", key="live_e1_btn"):
+        with tempfile.TemporaryDirectory() as td:
+            c_out = os.path.join(td, "c.json")
+            g_out = os.path.join(td, "g.json")
+            subprocess.run(["pf-fleet/cpu/pf_cpu.exe", "--fleet", "pf-fleet/fleet/fleet_100.json",
+                            "--Nx", str(min(global_nx, 1000)), "--Nu", "20", "--seed", str(global_seed), "--output", c_out], check=True)
+            subprocess.run(["pf-fleet/gpu/gpu_engine.exe", "--fleet", "pf-fleet/fleet/fleet_100.json",
+                            "--Nx", str(min(global_nx, 1000)), "--Nu", "20", "--mapping", "M2", "--batch", "G1", "--seed", str(global_seed), "--output", g_out], check=True)
+            cr = json.load(open(c_out))["results"]
+            gr = json.load(open(g_out))["results"]
+            agree = float(np.mean([(x["P_hat"] > global_p_star) == (y["P_hat"] > global_p_star) for x, y in zip(cr, gr)]) * 100.0)
+            st.success(f"Live CPU vs Simulator Decision Agreement: **{agree:.1f}%** (seed={global_seed})")
+
+# ===========================================================================
+# TAB 8: ID 77 Case Study
+# ===========================================================================
+with tabs[7]:
+    st.subheader("8. ID 77 Case Study: Why Fixed Sampling Flips Near p*")
+    render_provenance_badge("CPU / simulator", "pf-fleet/bench/id77_50seeds.csv")
+    df_77 = load_csv("pf-fleet/bench/id77_50seeds.csv")
+    if not df_77.empty:
+        n_seeds = st.slider("Number of CPU Seeds to Display", 5, len(df_77), len(df_77), 1, key="id77_n")
+        sub_77 = df_77.iloc[:n_seeds]
+        fig_77 = px.histogram(sub_77, x="P_hat", nbins=15, title=f"ID 77 CPU P_hat Distribution ({n_seeds} seeds)")
+        fig_77.add_vline(x=global_p_star, line_dash="dash", line_color="red", annotation_text=f"p*={global_p_star}")
+        fig_77.add_vline(x=0.0764, line_color="green", annotation_text="Ref 0.0764+/-0.0021")
+        fig_77.add_vline(x=0.0498, line_dash="dot", line_color="purple", annotation_text="T4 CUDA / Sim 0.0498")
+        fig_77.add_vline(x=0.0563, line_dash="dot", line_color="blue", annotation_text="Colab CPU 0.0563")
+        fig_77.add_vline(x=0.1308, line_dash="dot", line_color="orange", annotation_text="Local CPU 0.1308")
+        st.plotly_chart(fig_77, width="stretch")
+
+        nx_grid = np.array([100, 300, 1000, 3000, 10000, 20000])
+        se_grid = np.sqrt(0.0764 * (1 - 0.0764) / 20.0 + 0.04 / nx_grid)
+        from math import erf
+        flip_prob = [0.5 * (1.0 + erf((global_p_star - 0.0764) / (s * np.sqrt(2.0)))) * 100.0 for s in se_grid]
+        fig_flip = px.line(x=nx_grid, y=flip_prob, markers=True, log_x=True,
+                           labels=dict(x="Nx (State Particles)", y="Flip Probability (%)"),
+                           title="Analytical Decision-Flip Probability vs Nx (True P_ref=0.0764, Nu=20)")
+        st.plotly_chart(fig_flip, width="stretch")
+        csv_download(sub_77, "id77_seeds.csv", "dl_id77")
+
+    if st.button("Run Live Single-Component CPU Filter (ID 77)", key="live_77_btn"):
+        with tempfile.TemporaryDirectory() as td:
+            f77 = os.path.join(td, "f77.json")
+            o77 = os.path.join(td, "o77.json")
+            fl = load_json("pf-fleet/fleet/fleet_100.json")
+            fl["components"] = [c for c in fl["components"] if c["id"] == 77]
+            json.dump(fl, open(f77, "w"))
+            subprocess.run(["pf-fleet/cpu/pf_cpu.exe", "--fleet", f77, "--Nx", str(global_nx), "--Nu", "20", "--seed", str(global_seed), "--output", o77], check=True)
+            r77 = json.load(open(o77))["results"][0]
+            st.success(f"Live `pf_cpu.exe` ID 77 (Nx={global_nx}, seed={global_seed}): P_hat={r77['P_hat']:.4f}, Median RUL={r77['median_rul']}")
+
+# ===========================================================================
+# TAB 9: GPU Performance (T4)
+# ===========================================================================
+with tabs[8]:
+    st.subheader("9. Real Tesla T4 Performance & Break-Even")
+    render_provenance_badge("Real T4", "cuda_benchmarks_new_2.csv & Colab Cell 11")
+    st.info(
+        "**Notes:** `M=1,000` has two runs: `0.940s (342.3M steps/s)` in E2 (`cuda_benchmarks.csv`) / `0.946s` warm E10 (`cuda_benchmarks_new_2.csv`) "
+        "vs `1.091s (295.1M steps/s)` cold single run in E3 (`cuda_scaling.csv`). `FP32` is observation-cast only; `warp_efficiency = 1` is `Nu/padded_Nu` (not Nsight)."
+    )
+
+    df_e3 = get_t4_e3_scaling_data()
+    df_be = get_t4_breakeven_data()
+    df_t4_raw = load_csv("cuda_benchmarks_new_2.csv")
+
+    be_mode = st.radio("Break-Even Timing Scope", ["End-to-End (includes startup + I/O)", "Compute-Only (excludes startup + I/O)"], horizontal=True)
+    c1, c2 = st.columns(2)
+    with c1:
+        fig_tput = px.line(df_e3, x="M", y="Throughput_M", markers=True, log_x=True,
+                           title="Real T4 Throughput vs Fleet Size (M2+G1, FP64)")
+        st.plotly_chart(fig_tput, width="stretch")
+    with c2:
+        fig_be = go.Figure()
+        if "End-to-End" in be_mode:
+            fig_be.add_trace(go.Scatter(name="CPU E2E (2 vCPUs)", x=df_be["M"], y=df_be["CPU_E2E"], error_y=dict(type="data", array=df_be["CPU_E2E_SD"])))
+            fig_be.add_trace(go.Scatter(name="GPU E2E (Tesla T4)", x=df_be["M"], y=df_be["GPU_E2E"], error_y=dict(type="data", array=df_be["GPU_E2E_SD"])))
+        else:
+            fig_be.add_trace(go.Scatter(name="CPU Compute-Only", x=df_be["M"], y=df_be["CPU_Comp"], error_y=dict(type="data", array=df_be["CPU_Comp_SD"])))
+            fig_be.add_trace(go.Scatter(name="GPU Kernel-Only", x=df_be["M"], y=df_be["GPU_Comp"], error_y=dict(type="data", array=df_be["GPU_Comp_SD"])))
+        fig_be.update_layout(title=f"Break-Even: {be_mode}", xaxis_title="Fleet Size (M)", yaxis_title="Time (s)")
+        st.plotly_chart(fig_be, width="stretch")
+
+    if not df_t4_raw.empty:
+        breakdown = df_t4_raw[df_t4_raw["precision"] == "FP64"].groupby("fleet_size", as_index=False)[["filter_sec", "predict_sec", "aggregate_sec"]].mean()
+        fig_stack = px.bar(breakdown, x=breakdown["fleet_size"].astype(str), y=["filter_sec", "predict_sec", "aggregate_sec"],
+                           title="T4 Stage Breakdown (Filter-Latency-Bound at Small M)")
+        st.plotly_chart(fig_stack, width="stretch")
+        csv_download(df_t4_raw, "cuda_benchmarks_new_2.csv", "dl_t4")
+
+    e2_df = pd.DataFrame([
+        {"Config": "M1+G0", "Time_s": 4.223, "Throughput_M": 76.2},
+        {"Config": "M1+G1", "Time_s": 1.174, "Throughput_M": 274.1},
+        {"Config": "M2+G0", "Time_s": 3.868, "Throughput_M": 83.2},
+        {"Config": "M2+G1 (E2 warm)", "Time_s": 0.940, "Throughput_M": 342.3},
+    ])
+    st.dataframe(e2_df, width="stretch", hide_index=True)
+
+# ===========================================================================
+# TAB 10: Real Data (E9)
+# ===========================================================================
+with tabs[9]:
+    st.subheader("10. E9: Real Physical Datasets (15 Units, Preliminary)")
+    render_provenance_badge("CPU / simulator", "pf-fleet/bench/e9_real_data_evaluation.csv")
+    df_e9 = load_csv("pf-fleet/bench/e9_real_data_evaluation.csv")
+    if not df_e9.empty:
+        pos = int(df_e9["Decision_Correct"].sum())
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Decision Accuracy", f"{pos}/{len(df_e9)} ({pos/len(df_e9)*100:.1f}%)")
+        c2.metric("Always-Replace Baseline", "15/15 (100% — all True_RUL=50)")
+        c3.metric("Mean RUL Abs Error", f"{df_e9['RUL_Absolute_Error'].mean():.1f} cycles")
+
+        fig_e9 = px.scatter(df_e9, x="True_RUL", y="Pred_Median_RUL", color="Family", symbol="Decision_Correct",
+                            hover_data=["Unit_Name", "P_hat"], title="True vs Predicted Median RUL (Single Cut Point)")
+        fig_e9.add_hline(y=50, line_dash="dash", line_color="gray")
+        st.plotly_chart(fig_e9, width="stretch")
+
+        df_e9["Rel_Acc"] = np.maximum(0.0, 1.0 - df_e9["RUL_Absolute_Error"] / np.maximum(1.0, df_e9["True_RUL"]))
+        df_e9["Alpha_Lambda_20pct"] = df_e9["RUL_Absolute_Error"] <= 0.20 * df_e9["True_RUL"]
+        fam_e9 = df_e9.groupby("Family", as_index=False).agg(
+            Units=("Unit_ID", "count"),
+            MAE_Cycles=("RUL_Absolute_Error", "mean"),
+            Rel_Accuracy=("Rel_Acc", "mean"),
+            Alpha_Lambda_20pct=("Alpha_Lambda_20pct", "mean"),
+            Correct=("Decision_Correct", "sum"),
+        )
+        st.dataframe(fam_e9, width="stretch", hide_index=True)
         st.dataframe(df_e9, width="stretch", hide_index=True)
-    with c_r:
-        if os.path.exists("pf-fleet/plots/checkpoint_battery_bearing_rul.png"):
-            st.image("pf-fleet/plots/checkpoint_battery_bearing_rul.png", caption="Real NASA Battery & Bearing RUL Checkpoint")
+        csv_download(df_e9, "e9_real_data_evaluation.csv", "dl_e9")
+
+# ===========================================================================
+# TAB 11: Roadmap, Threats to Validity, Reproducibility
+# ===========================================================================
+with tabs[10]:
+    st.subheader("11. Roadmap, Threats to Validity & Reproducibility")
+    render_provenance_badge("Python simulation", f"Git tag: {GIT_TAG}")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown(
+            "### Pending Work (Post-Demo)\n"
+            "- Integrate `C1+C2` round-based sampler into `gpu_cuda_engine.cu`\n"
+            "- Make `S4` pilot budget-aware & reuse prior-interval decisions\n"
+            "- True `float` FP32 CUDA kernels + `D1–D5` divergence fixes + Nsight\n"
+            "- E4 filter-replicate test & E9 multi-cut-point + leak-free C-MAPSS fusion\n"
+            "- Complete literature novelty check\n"
+        )
+    with c2:
+        st.markdown(
+            "### Threats to Validity\n"
+            "- Model-based reference truth (`Nx=20,000, Nu=100`)\n"
+            "- Single Tesla T4 GPU & noisy 2-vCPU Colab baseline\n"
+            "- E6 (`Binomial`) & E7 (`CostModel`) are Python simulations\n"
+            "- E9 covers only 15 units at one cut point (`True_RUL=50`)\n"
+        )
+
+    st.markdown("### Reproducibility & File Hashes")
+    st.code(
+        "python pf-fleet/fleet/fleet_generator.py --sizes 100 300 1000 3000 10000\n"
+        "python pf-fleet/plots/generate_paper_figures.py",
+        language="bash",
+    )
+    hashes_df = compute_file_hashes([
+        "cuda_benchmarks_new_2.csv",
+        "pf-fleet/bench/e6_10seeds_summary.csv",
+        "pf-fleet/bench/e7_10seeds_summary.csv",
+        "pf-fleet/bench/e4_coverage_results.csv",
+        "pf-fleet/bench/e5_nx_nu_tradeoff.csv",
+        "pf-fleet/bench/e9_real_data_evaluation.csv",
+        "pf-fleet/bench/id77_50seeds.csv",
+    ])
+    st.dataframe(hashes_df, width="stretch", hide_index=True)
+    csv_download(hashes_df, "file_hashes.csv", "dl_hashes")
