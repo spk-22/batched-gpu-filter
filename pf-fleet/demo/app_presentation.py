@@ -295,11 +295,48 @@ with tabs[5]:
 
         st.write(f"**Disagreeing Component IDs ({len(diff_ids)} / {len(dec_cpu)}):** `{diff_ids}` (Earlier `test_e1_correctness.py` `97.0%` run had 3 borderline IDs near `p*=0.05`: `42, 77, 91`.)")
 
+    if os.path.exists("pf-fleet/bench/id77_50seeds.csv"):
+        df_77 = pd.read_csv("pf-fleet/bench/id77_50seeds.csv")
+        fig_77, ax_77 = plt.subplots(figsize=(7, 3.0))
+        ax_77.hist(df_77["P_hat"], bins=12, color="#457b9d", edgecolor="white", alpha=0.88)
+        ax_77.axvline(0.05, color="#d90429", linestyle="--", linewidth=2, label="Threshold p* = 0.05")
+        ax_77.axvline(0.0764, color="#2b9348", linestyle="-", linewidth=2, label="Ref (Nx=20k) = 0.0764")
+        ax_77.axvline(df_77["P_hat"].mean(), color="#f4a261", linestyle=":", linewidth=2, label=f"CPU Nx=300 mean = {df_77['P_hat'].mean():.4f}")
+        ax_77.set_xlabel("ID 77 P_hat across 50 CPU seeds (Nx=300, Nu=20)")
+        ax_77.set_ylabel("Count")
+        ax_77.set_title("Borderline Unit ID 77: Decision Flips Across Seeds (Consistent with Filter Bias)", fontsize=10, fontweight="bold")
+        ax_77.legend(fontsize=8)
+        plt.tight_layout()
+        st.pyplot(fig_77)
+
 # ---------------------------------------------------------------------------
-# TAB 7: Real Data (E9)
+# TAB 7: T4 + Real Data (E9)
 # ---------------------------------------------------------------------------
 with tabs[6]:
-    st.subheader("7. Real NASA Physical Units (Experiment E9)")
+    st.subheader("7. Real Tesla T4 Throughput, Break-Even & Real NASA Data (E9)")
+    t4_c1, t4_c2 = st.columns(2)
+    with t4_c1:
+        st.markdown("**Real Tesla T4 Throughput (`M2 + G1, FP64`):** `3.40e8` steps/s (`M=1,000`) → `4.43e8` steps/s (`M=10,000`, `7.23s`).")
+        be_data = pd.DataFrame([
+            {"M": 10, "CPU_s": 0.2142, "CPU_std": 0.0660, "GPU_s": 0.3939, "GPU_std": 0.0253},
+            {"M": 15, "CPU_s": 0.5425, "CPU_std": 0.2185, "GPU_s": 0.4929, "GPU_std": 0.1511},
+            {"M": 20, "CPU_s": 0.7317, "CPU_std": 0.2023, "GPU_s": 0.3873, "GPU_std": 0.0710},
+            {"M": 25, "CPU_s": 0.6946, "CPU_std": 0.0532, "GPU_s": 0.3458, "GPU_std": 0.0371},
+            {"M": 50, "CPU_s": 1.5255, "CPU_std": 0.2832, "GPU_s": 0.5401, "GPU_std": 0.1250},
+        ])
+        fig_be, ax_be = plt.subplots(figsize=(6, 3.0))
+        ax_be.errorbar(be_data["M"], be_data["CPU_s"], yerr=be_data["CPU_std"], fmt="o-", color="#e76f51", capsize=3, label="CPU End-to-End (2 vCPUs)")
+        ax_be.errorbar(be_data["M"], be_data["GPU_s"], yerr=be_data["GPU_std"], fmt="s-", color="#2a9d8f", capsize=3, label="T4 GPU End-to-End")
+        ax_be.set_xlabel("Fleet Size M")
+        ax_be.set_ylabel("Wall Time (s)")
+        ax_be.set_title("End-to-End Break-Even (~15-20 components, 2 vCPUs)", fontsize=9.5, fontweight="bold")
+        ax_be.legend(fontsize=8)
+        plt.tight_layout()
+        st.pyplot(fig_be)
+    with t4_c2:
+        st.dataframe(be_data, width="stretch", hide_index=True)
+        st.caption("Real hardware numbers (10 repeats, warm-up dropped); real-data E9 results below are preliminary.")
+
     df_e9 = pd.read_csv("pf-fleet/bench/e9_real_data_evaluation.csv")
     c_l, c_r = st.columns([3, 2])
     with c_l:

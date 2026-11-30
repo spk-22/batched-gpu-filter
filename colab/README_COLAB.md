@@ -33,6 +33,11 @@ Upload **only these 2 folders** (total ~58 MB):
 ### What datasets do you NOT need to upload?
 You do **NOT** need to upload the giant raw NASA archives (`BatteryAgingARC-*.zip`, `IMS.7z`, `CMAPSSData.zip`, `mill.mat`) or `pf-fleet/data/processed/*.npz`, because all sensor histories, ground-truth RULs, thresholds, and parameters are already extracted into the `pf-fleet/fleet/*.json` files above.
 
+To regenerate `fleet_3000.json` and `fleet_10000.json` locally from scratch (excluded from git via `.gitignore`):
+```bash
+python pf-fleet/fleet/fleet_generator.py --sizes 100 300 1000 3000 10000
+```
+
 ---
 
 ## 2. Step-by-Step Instructions on Google Colab
