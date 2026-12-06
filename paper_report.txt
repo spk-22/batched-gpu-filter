@@ -27,7 +27,9 @@ family. On a real Tesla T4 GPU with M=1,000 components (Nx=300 state particles,
 Nu=20 trajectories, four model families), the engine achieves 342.3M
 particle-steps/s in E2 (warm) and 442.6M steps/s at M=10,000 (E3), breaking
 even against a 2-vCPU OpenMP baseline at approximately 15-20 components
-(end-to-end) and from M=10 (compute-only). Real T4 vs CPU correctness (E1,
+(end-to-end) and from M=10 (compute-only). 
+
+Real T4 vs CPU correctness (E1,
 M=100): 97.0% decision agreement, RMSE relative difference 1.41% (target <2%;
 met), median RUL mean relative difference 3.66% (target <1%; not met, honestly
 disclosed). The adaptive sampler (E6) achieves 8.5x, 5.7x, and 3.8x
