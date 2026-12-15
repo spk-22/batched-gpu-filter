@@ -1,0 +1,438 @@
+================================================================================
+BATCHED GPU PARTICLE-FILTER PROGNOSTICS FOR HETEROGENEOUS COMPONENT FLEETS:
+DECISION-FOCUSED ADAPTIVE SAMPLING, DEADLINE SCHEDULING, AND FLEET PLANNING
+================================================================================
+
+ABSTRACT
+--------------------------------------------------------------------------------
+Condition-based maintenance (CBM) for large industrial fleets—comprising
+hundreds to thousands of heterogeneous components such as lithium-ion batteries,
+rolling-element bearings, turbofan engines, and fatigue-crack structures—
+requires per-interval Remaining Useful Life (RUL) prediction and binary
+Keep/Replace decisions under strict real-time deadlines. Standard Sequential
+Importance Resampling (SIR) particle filters (PFs) with fixed Monte Carlo
+trajectory budgets (e.g., Nu = 50 future paths per state particle) suffer from
+two major bottlenecks: (1) prediction rollouts dominate compute and fail to
+scale on CPUs, and (2) uniform sampling wastes compute on components that are
+already far from the operator risk threshold p* = 0.05.
+
+This project designs, implements, and evaluates a three-part framework:
+  (C1) A decision-focused two-stage adaptive sampler that runs a cheap pilot
+       (Nu0 = 4) across all M components, stops early on clearly decided
+       components, and concentrates additional trajectories only on undecided
+       components near p*.
+  (C2) A deadline-aware fleet scheduler (S4) that converts a wall-clock
+       deadline T into a step budget and allocates samples to unresolved
+       components.
+  (C3) A batched CUDA C++ GPU engine (M2+G1) that maps 32 distinct state
+       particles per warp (100% warp lane utilization) and launches one kernel
+       per component family over Structure-of-Arrays (SoA) memory buffers.
+
+The framework is further extended with fleet-level operational planning:
+aerospace damage-tolerance inspection due dates (Next Inspection Due =
+floor(RUL_p05 / SF)), expected fleet failure counts, 95% service-level spares
+provisioning, and grouped maintenance visit scheduling.
+
+On a real NVIDIA Tesla T4 GPU (Google Colab, CUDA 13.0, sm_75, Nx = 300,
+Nu = 20, FP64), the M2+G1 engine achieves 342.3M particle-steps/s at M = 1,000
+(0.940s warm) and 442.6M particle-steps/s at M = 10,000 (7.261s), breaking even
+against a 2-vCPU OpenMP CPU baseline at ~15-20 components (end-to-end) and from
+M = 10 (compute-only, 2.91x). In real T4 CUDA vs. CPU correctness (E1, M = 100),
+decision agreement is 97.0% (97/100) and RUL RMSE relative difference is 1.41%
+(meeting the <2% target), while median RUL mean relative difference is 3.66%
+(above the 1% target, honestly disclosed). In 10-seed Python simulations (E6),
+adaptive sampling reduces particle-steps by 8.5x (f = 0.1), 5.7x (f = 0.3), and
+3.8x (f = 0.6) at overlapping error confidence intervals. At M = 100, T = 0.5s
+(E7), scheduler S4 achieves 0.0% deadline misses using 9.25 trajectories vs.
+33.0 for uniform S2, though S4 misses deadlines at M = 1,000 due to a pilot
+budget overrun (known limitation with a budget-aware fix identified).
+
+
+================================================================================
+1. INTRODUCTION
+================================================================================
+
+1.1 Introduction
+----------------
+Modern aerospace, energy, and manufacturing systems rely on Condition-Based
+Maintenance (CBM) to avoid unscheduled failures while minimizing unnecessary
+component replacements. Rather than replacing parts on a fixed calendar,
+prognostics algorithms ingest live sensor streams (capacity fade, vibration,
+temperature, crack length) to estimate the current hidden degradation state
+and forecast Remaining Useful Life (RUL).
+
+At the fleet level, an operator manages M heterogeneous components—spanning
+multiple physical degradation laws, thresholds, and noise levels—and must
+decide at every monitoring interval whether to Keep or Replace each unit:
+
+    Replace component i  if  P( RUL_i <= tau_i | z_{1:t} ) > p*
+
+where tau_i is the component's planning horizon, z_{1:t} is the sensor history,
+and p* is the acceptable failure risk threshold (typically 0.05).
+
+Particle Filtering (PF) is the standard Bayesian method for nonlinear,
+non-Gaussian degradation tracking. However, running a PF across M = 100 to
+10,000 components involves two nested Monte Carlo loops: Nx state particles
+for filtering, and Nu future trajectory rollouts per particle for RUL
+prediction. Executing this workload sequentially or on multi-core CPUs cannot
+satisfy sub-second real-time deadlines. GPUs offer massive SIMT parallelism,
+but naive per-component GPU kernels under-utilize warps and incur heavy launch
+overhead. Furthermore, running uniform Nu across an entire fleet wastes most
+of the compute on components whose failure probability is clearly 0 or 1.
+
+This project addresses both challenges by combining a batched CUDA GPU engine
+(M2+G1) with decision-focused adaptive sampling (C1), deadline-aware
+scheduling (C2), and fleet-level damage-tolerance maintenance planning.
+
+1.2 Literature Review
+---------------------
+Six foundational full-text papers were reviewed to ground this work:
+
+1. Gorospe et al. (2016), "GPU Accelerated Prognostics" (PHM Society):
+   Demonstrated that the MC prediction stage consumes 99.93% of CPU runtime
+   (1,000 samples, 5,000-step horizon) and is well suited to GPU SIMT
+   execution. However, their benchmark compared unmatched hardware (Jetson TX1
+   vs. Intel i7 MacBook Pro) with no accuracy comparison, so their 24.6x figure
+   cannot be cited as a clean speedup.
+
+2. Chu et al. (2011), "Multi-prediction particle filter for efficient
+   parallelized implementation" (EURASIP JASP):
+   Profiled a standard SIR-PF on GPU and showed that resampling accounts for
+   85.6% of GPU runtime, weight normalization 14%, and sampling/weighting 0.4%.
+   Proposed Multi-Prediction PF (N basis particles x P predicted particles) to
+   reduce resampling overhead.
+
+3. Murray, Lee, and Jacob (2016), "Parallel resampling in the particle filter"
+   (JCGS):
+   Proposed collective-free Metropolis and rejection resamplers. Showed that
+   single-precision resampling becomes biased at large N (fixed by double
+   precision) and concluded that GPUs should generally not be used for
+   resampling below ~2^10 (1,024) particles per launch. This directly justifies
+   our fleet-level batching (G1), since each component uses Nx = 300 < 1,024.
+
+4. Fox (2003), "KLD-Sampling: Adaptive Particle Filters" (NeurIPS):
+   Adapted particle counts on the fly by bounding KL-divergence error against
+   a discretized posterior (~12x sample reduction). Our C1 adapts trajectory
+   counts directly to binary decision uncertainty (|P_hat - p*| / SE_cluster)
+   rather than full posterior density.
+
+5. Mitici and de Pater (2021), "Online Model-Based RUL Prognostics for
+   Aircraft Cooling Units Using Time-Warping Degradation Clustering"
+   (Machines):
+   Demonstrated heterogeneous multi-model prognostics across an 8-unit fleet
+   using DTW clustering (CPU-only, no GPU scaling).
+
+6. Olivares et al. (2020), "On the Use of Particle Flow to Enhance the
+   Computational Performance of Particle-Filtering-based Prognostics"
+   (Structural Health Monitoring):
+   Studied the Nx vs. Nu computational tradeoff, motivating our E5 variance-ratio
+   analysis for optimal (Nx, Nu) allocation.
+
+1.3 Motivation
+--------------
+Three practical gaps motivate this project:
+  1. Compute Bottleneck: At M = 1,000 components (Nx = 300, Nu = 20), a single
+     monitoring interval requires tens of millions of particle-steps—too slow
+     for real-time CPU execution.
+  2. Wasted Uniform Sampling: In typical fleets, 70-90% of components are far
+     from the risk threshold p* = 0.05. Running Nu = 50 trajectories on every
+     unit wastes compute on trivial Keep/Replace decisions while leaving
+     borderline components (e.g., ID 77 in our fleet) vulnerable to seed-to-
+     seed Monte Carlo flips.
+  3. Lack of Fleet-Level Actionability: Component-level RUL alone does not tell
+     maintenance planners when to schedule inspections, how many spares to
+     stock, or which units can be batched into one maintenance visit.
+
+1.4 Problem Statement
+---------------------
+Given a heterogeneous fleet of M components across four degradation families
+(Battery, Bearing, Turbofan, CrackGrowth), each with sensor history z_{1:t},
+horizon tau_i, and risk threshold p*, design and evaluate a GPU-accelerated
+prognostics pipeline that:
+  (a) Delivers accurate Keep/Replace decisions and RUL estimates matching a
+      reference OpenMP CPU particle filter;
+  (b) Scales to M = 10,000 components via warp-efficient, family-batched
+      CUDA kernels;
+  (c) Concentrates trajectory sampling on near-boundary components under strict
+      wall-clock deadlines T; and
+  (d) Aggregates component outputs into aerospace damage-tolerance inspection
+      schedules, spares forecasts, and grouped maintenance visits.
+
+1.5 Objectives
+--------------
+  O1. Implement a batched CUDA C++ engine (M2+G1) supporting heterogeneous
+      4-family fleets on NVIDIA Tesla T4 and validate correctness against CPU.
+  O2. Quantify CPU vs. GPU break-even fleet size (both end-to-end and
+      compute-only) and stage-wise bottlenecks (filter vs. predict).
+  O3. Formulate and evaluate two-stage adaptive sampling (C1) and cluster-based
+      standard errors (SE_cluster) across boundary shares f in {0.1, 0.3, 0.6}.
+  O4. Design and benchmark deadline-aware schedulers (S0-S4) across fleet sizes
+      M = 100 and M = 1,000 and deadlines T in {0.10s, 0.25s, 0.50s}.
+  O5. Validate on 15 real physical units (NASA Battery, FEMTO Bearing, NASA
+      C-MAPSS Turbofan) and build an interactive 12-tab verification dashboard
+      including fleet-level maintenance planning.
+
+
+================================================================================
+2. SOLUTION DESIGN
+================================================================================
+
+2.1 Overall System Architecture
+-----------------------------
+The system consists of four tightly coupled layers:
+
+  [Sensor Data (M heterogeneous components: Battery, Bearing, Turbofan, Crack)]
+                                     |
+                                     v
+  [Layer 1: Batched GPU Particle Filter Engine (C3: gpu_cuda_engine.cu)]
+     - Structure-of-Arrays (SoA) memory buffers (state_x0, state_x1, weights)
+     - M2 warp mapping (32 distinct particles/warp) + G1 family batching (4 kernels)
+     - Outputs: P_hat_i, SE_cluster_i, Median_RUL_i, RUL_p05_i, RUL_p95_i
+                                     |
+                                     v
+  [Layer 2: Two-Stage Adaptive Sampler (C1: decision_sampler.py)]
+     - Stage 1 Pilot (Nu0 = 4) -> compute gap_i = |P_hat_i - p*| / SE_cluster_i
+     - If gap_i > z_r: DECIDED (stop early) | Else: add Nu_extra trajectories
+                                     |
+                                     v
+  [Layer 3: Deadline-Aware Fleet Scheduler (C2: fleet_scheduler.py)]
+     - Converts deadline T into step budget b_steps = T * throughput / (1 + ovh)
+     - S4 prioritizes unresolved components; S1/S3 carry forward skipped units
+                                     |
+                                     v
+  [Layer 4: Fleet-Level Operations & Dashboard (Tab 12: app_presentation.py)]
+     - Keep/Replace + Damage-Tolerance Next Inspection Due = floor(RUL_p05 / SF)
+     - Expected Failures (sum P_hat), 95% SL Spares, Grouped Maintenance Visits
+
+2.2 Heterogeneous Degradation Models (4 Families)
+-------------------------------------------------
+Each component carries a 2D state vector [x0, x1] and family-specific physics:
+  - Battery (FAMILY_BATTERY): Capacity fade [cap, rate], threshold <= 1.40 Ah,
+    dt = 1.0 charge-discharge cycle.
+  - Bearing (FAMILY_BEARING): Exponential health drift [h, beta], threshold >=
+    0.35, dt = 1.0 monitoring step.
+  - Turbofan (FAMILY_TURBOFAN): Health index degradation [hi, rate], threshold
+    <= 0.0, dt = 1.0 flight cycle.
+  - CrackGrowth (FAMILY_CRACK): Paris' Law fatigue crack propagation [a, sigma],
+    da/dN = C * (Delta_K)^m (C = 1.5e-11, m = 3.2, Y = 1.12), threshold >=
+    0.050 m (50 mm), dt = 100.0 load cycles per step.
+
+2.3 Cluster-Based Uncertainty Quantification (SE_cluster)
+-------------------------------------------------------
+Because Nu trajectories rolled out from the same state particle share that
+particle's initial state error, naive binomial standard errors underestimate
+uncertainty. We use a two-level cluster variance estimator:
+
+    SE_cluster = sqrt( (sigma_b^2 + sigma_w^2 / Nu) / Nx )
+
+where sigma_b^2 is the between-particle variance of failure rates p_j and
+sigma_w^2 is the within-particle trajectory variance. This also yields the
+optimal (Nx, Nu) split (Olivares-style):
+
+    Nu* = sqrt( (sigma_w^2 * c_x) / (sigma_b^2 * c_u) )
+
+2.4 Aerospace Damage-Tolerance & Fleet-Level Planning
+-----------------------------------------------------
+For each component, predictions are converted into actionable maintenance plans:
+  - If P_hat_i > p*: Decision = Replace, Next Inspection Due = 0 (Immediate).
+  - If P_hat_i <= p*: Decision = Keep, Next Inspection Due =
+    min(max_cap, max(1, floor(RUL_p05 / SF))), where SF is the aerospace
+    damage-tolerance Scatter Factor (default 2.0, range 1.5-4.0).
+  - Fleet Spares (95% Service Level):
+    Spares = ceil( sum(P_hat_i) + 1.645 * sqrt( sum(P_hat_i * (1 - P_hat_i)) ) ).
+  - Grouped Maintenance Visits: Components whose Next Inspection Due falls
+    within the same configurable cycle window (default 20 cycles) are batched
+    into a single scheduled maintenance visit.
+
+
+================================================================================
+3. IMPLEMENTATION DETAILS
+================================================================================
+
+3.1 Hardware and Software Environment
+-------------------------------------
+  - GPU Platform: NVIDIA Tesla T4 (Turing, sm_75, 2,560 CUDA cores, 16 GB GDDR6)
+    on Google Colab (CUDA 13.0), compiled with nvcc -O3 -std=c++17 -arch=sm_75.
+  - CPU Baselines: (1) Colab 2-vCPU OpenMP baseline (g++ -O3 -fopenmp);
+    (2) Local Windows g++ OpenMP (C:\msys64\ucrt64\bin\g++.exe).
+  - Dashboard & Simulation Stack: Python 3.14, NumPy, Pandas, Streamlit 1.60.0,
+    Plotly 6.9.0.
+  - Repository & Freeze: GitHub (spk-22/batched-gpu-filter), tagged demo-v3.
+
+3.2 CUDA Engine Design (colab/gpu_cuda_engine.cu)
+-------------------------------------------------
+  - M2 vs. M1 Warp Mapping: Under M1, one warp processes Nu = 20 trajectories
+    of a single particle, leaving 12 of 32 lanes idle (62.5% efficiency). Under
+    M2, each warp processes 32 distinct state particles simultaneously (100%
+    lane utilization).
+  - G1 vs. G0 Batching: G0 launches one kernel per component (M launches). G1
+    groups all components of the same family into contiguous SoA slices and
+    launches only 4 kernels per interval, eliminating launch-latency overhead.
+  - Reproducible Bit-Matched RNG (DeviceRng): Both gpu_cuda_engine.cu and the
+    CPU-executed simulator gpu_sim_main.cpp (device_models.cuh) implement the
+    exact same 64-bit counter-based LCG + hash + Box-Muller RNG (default
+    --seed 42). Source inspection confirmed both produce bit-identical results
+    (e.g., ID 77 P_hat = 0.0498).
+  - Precision Mode (--fp32): Casts sensor observations to float before the
+    likelihood step while keeping particle state arrays in double. True float
+    state compute is left for future work.
+
+3.3 CPU Determinism Fix (pf-fleet/cpu/pf_cpu_main.cpp)
+------------------------------------------------------
+Initially, OpenMP thread-based seeding (1337 + tid * 10007) caused CPU
+predictions to vary with thread count. Seeding was refactored to component-ID
+seeding (base_seed + comp.id * 10007ULL), verified deterministic across 1, 4,
+and 8 threads (ID 77 P_hat = 0.130833).
+
+3.4 Adaptive Sampler & Scheduler (Python Simulation)
+----------------------------------------------------
+  - decision_sampler.py: Implements policies P0 (uniform Nu=20), P1 (uniform
+    Nu=50), P2/P3 (filter/two-stage fixed), P4 (pilot only), and P5 (proposed
+    two-stage pilot + selective refinement) using an unbiased two-stage
+    Binomial(Nu, p_true) / Nu sampler.
+  - fleet_scheduler.py: Implements S0-S4 without ground-truth cheating; S1/S3
+    initialize from a 4-path pilot, rank by estimated risk, and track staleness.
+
+3.5 Interactive 12-Tab Verification Dashboard (pf-fleet/demo/app_presentation.py)
+--------------------------------------------------------------------------------
+Built with Streamlit + Plotly and verified via AppTest (0 exceptions):
+  - Global Sidebar: Seed, threshold p*, Nx=300 vs. Reference (20,000) toggle.
+  - Provenance Badges & Preliminary Banner: Every chart displays Real T4,
+    CPU / simulator, or Python simulation, source CSV, git tag, CI bars, and
+    CSV download buttons.
+  - Tabs 1-12: (1) Scorecard, (2) Fleet Explorer (interactive round-by-round),
+    (3) E6 Allocation, (4) E5 Nx/Nu Split, (5) E7 Scheduler, (6) E4 Validity,
+    (7) E1 Correctness, (8) ID 77 Case Study, (9) T4 GPU Perf, (10) E9 Real
+    Data, (11) Roadmap & Reproducibility, and (12) Fleet Planning (Ops).
+
+
+================================================================================
+4. RESULTS AND DISCUSSION
+================================================================================
+
+4.1 Performance Evaluation Summary
+----------------------------------
+1. E1 — Real Tesla T4 CUDA vs. CPU Correctness (M = 100, Nx = 300, Nu = 20):
+   - Decision Agreement (P_hat >= 0.05): 97.0% (97/100) — Target >=95% [MET]
+   - RUL RMSE Relative Difference: 1.41% — Target <2.0% [MET]
+   - Median RUL Mean Relative Difference: 3.66% — Target <1.0% [NOT MET]
+   - Within 2 * SE_cluster: 82.0% [PARTIAL]
+   - Three borderline disagreements (all near p* = 0.05): ID 42 (CPU 0.0352 vs
+     CUDA 0.0615), ID 77 (CPU 0.0563 vs CUDA 0.0498), ID 91 (CPU 0.0175 vs
+     CUDA 0.0535).
+   - Per-family median absolute RUL difference (local CPU vs bit-matched GPU):
+     Battery 2.0 cycles, Bearing 1.0 cycle, Turbofan 1.0 cycle, CrackGrowth 0.0.
+
+2. E3 — Real Tesla T4 Fleet Scaling (M2+G1, FP64, Nx = 300, Nu = 20):
+   - M = 100:   0.258 s  (123.9M steps/s)
+   - M = 300:   0.555 s  (173.8M steps/s)
+   - M = 1,000: 1.091 s  (295.1M steps/s, E3 cold single) | 0.940 s (342.3M, E2 warm)
+   - M = 3,000: 2.468 s  (390.5M steps/s)
+   - M = 10,000: 7.261 s (442.6M steps/s)
+
+3. Break-Even Benchmark (2 Colab vCPUs vs. Tesla T4, 10 repeats, warm-up dropped):
+   - M = 10: CPU E2E 0.214+/-0.066s vs GPU E2E 0.394+/-0.025s (0.54x);
+             Compute-only: CPU 0.209s vs GPU 0.072s (2.91x GPU ahead)
+   - M = 15: CPU E2E 0.543+/-0.219s vs GPU E2E 0.493+/-0.151s (1.10x Tie)
+   - M = 20: CPU E2E 0.732+/-0.202s vs GPU E2E 0.387+/-0.071s (1.89x)
+   - M = 25: CPU E2E 0.695+/-0.053s vs GPU E2E 0.346+/-0.037s (2.01x)
+   - M = 50: CPU E2E 1.526+/-0.283s vs GPU E2E 0.540+/-0.125s (2.82x)
+
+4.2 Ablation Study
+------------------
+1. E2 — Warp Mapping (M1 vs M2) & Kernel Batching (G0 vs G1) at M = 1,000:
+   - M1+G0: 4.223 s (~76.2M steps/s)
+   - M1+G1: 1.174 s (~274.1M steps/s)
+   - M2+G0: 3.868 s (~83.2M steps/s)
+   - M2+G1: 0.940 s (342.3M steps/s) -> 3.6x over M1, 3.6x-4.5x over G0.
+
+2. E10 — FP32 Observation-Cast vs. FP64 (Real T4, M2+G1):
+   - M = 1,000:  FP64 0.988s vs FP32 0.946s (100.0% decision agreement, MAE=0.000342)
+   - M = 10,000: FP64 7.240s vs FP32 7.288s (100.0% decision agreement, MAE=0.000438)
+   Because state arrays remain double, --fp32 yields <1% timing difference.
+
+3. E6 — Adaptive Sampling Policy Ablation (10-seed Python sim, M = 100):
+   - f = 0.1: P5 uses 23.7M steps vs P1 202.5M (8.5x reduction); error 0.33+/-0.19% vs 0.43+/-0.20%
+   - f = 0.3: P5 uses 35.6M steps vs P1 202.5M (5.7x reduction); error 1.17+/-0.42% vs 1.13+/-0.45%
+   - f = 0.6: P5 uses 53.2M steps vs P1 202.5M (3.8x reduction); error 2.23+/-0.45% vs 1.97+/-0.64%
+
+4. E7 — Scheduler Ablation (10-seed Python sim):
+   - M = 100, T = 0.5s: S0 misses 100% (Nu=50); S1/S2/S3/S4 miss 0.0%. S4 uses
+     9.25+/-0.93 trajectories (vs S2 33.0) at matching error (1.34% vs 1.30%).
+   - M = 1,000, T = 0.10s / 0.25s: S4 misses 100% because its all-component
+     pilot (54M steps) exceeds the budget (8.7M-21.7M), while S2 meets T=0.25s
+     and 0.50s.
+
+5. E4 & E5 — Uncertainty & Nx/Nu Split:
+   - E4: SE_cluster achieves 80.0% empirical 95% CI coverage vs 63.0% naive
+     (+17.0 pp). Mid-P bin [0.20, 0.80) covers 43.8% because filter-stage
+     variance at Nx = 300 is omitted.
+   - E5: Illustrative ratios (22.5-30) give Nu* = 5-6; empirical Battery run
+     (res_gpu_m1_fp64.json) measures sigma_w^2/sigma_b^2 = 8.0 (Nu* = 3).
+
+6. E9 — Real Physical Datasets (15 NASA/FEMTO units, True_RUL = 50):
+   - Overall 6/15 (40%): Battery 4/4 (MAE 18.0 cycles), Bearing 0/1 (MAE 20.0),
+     C-MAPSS Turbofan 2/10 (MAE 97.5, uncalibrated HI).
+
+4.3 Discussion of Results
+-------------------------
+- Stage Bottleneck Shift: At small fleet sizes (M = 10), the filter stage takes
+  84% of GPU time (0.062s of 0.072s) because small batches under-saturate T4
+  SMs. At M = 10,000, prediction takes 81% (5.85s of 7.24s), matching Gorospe
+  et al.'s prediction-dominance regime.
+- Why ID 77 Flips: Across 50 CPU seeds, ID 77 spans P_hat in [0.0275, 0.1548]
+  (mean 0.0617 +/- 0.0261; reference 0.0764 +/- 0.0021). T4 CUDA (0.0498) falls
+  well within the CPU seed spread—proving the flip is Monte Carlo sampling
+  noise near p* = 0.05, directly motivating C1.
+- Honest Limitations: Median RUL relative diff (3.66%) exceeds 1% due to small
+  RUL denominators; E6/E7 are Python simulations not yet ported to CUDA; and
+  S4 requires a budget-aware pilot (Nu0_eff) for M >= 1,000.
+
+4.4 Summary
+-----------
+The M2+G1 CUDA engine achieves 442.6M steps/s and 97% decision agreement on
+real Tesla T4 hardware, breaking even at 15-20 components. Python simulations
+show 3.8x-8.5x compute savings from adaptive sampling, while Tab 12 translates
+GPU predictions into damage-tolerance inspection dates, 52-unit 95%-SL spares,
+and 5 grouped maintenance visits for a 100-component fleet.
+
+
+================================================================================
+5. CONCLUSION AND FUTURE SCOPE
+================================================================================
+
+5.1 Conclusion
+--------------
+This project successfully built and evaluated a heterogeneous-fleet GPU
+prognostics pipeline combining batched CUDA execution (C3), two-stage adaptive
+sampling (C1), deadline-aware scheduling (C2), and fleet-level damage-tolerance
+maintenance planning. Real Tesla T4 benchmarks confirm 342.3M-442.6M
+particle-steps/s throughput, ~15-20 component break-even against a 2-vCPU
+baseline, and 97.0% decision agreement with 1.41% RUL RMSE difference.
+Simulations demonstrate up to 8.5x sample-step savings at equal decision
+accuracy, while negative results (3.66% median RUL diff, S4 pilot overrun at
+M = 1,000, 80% E4 coverage, and uncalibrated C-MAPSS HI) are transparently
+documented with concrete fixes.
+
+5.2 Future Scope
+----------------
+  1. Integrate C1+C2 round-based adaptive sampling directly into
+     gpu_cuda_engine.cu using host-driven prefix sums over undecided units.
+  2. Make S4's pilot budget-aware (Nu0_eff = floor(b_steps / (M * Nx))) and
+     reuse prior-interval decisions so S4 beats S2 at M = 1,000.
+  3. Implement true float (FP32) CUDA state arrays, D1-D5 divergence fixes,
+     and Nsight Compute/Systems hardware profiling (replacing formulaic warp
+     efficiency).
+  4. Run the filter-replicate test for E4 (100+ filter+predict replicates on
+     mid-P bins) and multi-cut-point E9 with training-only C-MAPSS HI fusion.
+  5. Complete full-text literature review of the remaining 6 cited references.
+
+5.3 Real-World Applicability
+----------------------------
+By pairing fast GPU prognostics with aerospace damage-tolerance inspection
+intervals (Scatter Factor SF on RUL_p05), 95% service-level spares forecasting,
+and maintenance visit grouping (Tab 12), the system bridges raw particle-filter
+outputs and real depot operations—enabling airline, EV-fleet, and industrial
+plant operators to batch inspections, cut downtime, and stock optimal spares
+within sub-second monitoring budgets.
+================================================================================

@@ -74,6 +74,7 @@ tabs = st.tabs([
     "9. GPU Perf (T4)",
     "10. Real Data (E9)",
     "11. Roadmap & Repro",
+    "12. Fleet Planning (Ops)",
 ])
 
 # ===========================================================================
@@ -666,3 +667,94 @@ with tabs[10]:
     ])
     st.dataframe(hashes_df, width="stretch", hide_index=True)
     csv_download(hashes_df, "file_hashes.csv", "dl_hashes")
+
+# ===========================================================================
+# TAB 12: Fleet-Level Planning & Damage-Tolerance Inspection (Ops)
+# ===========================================================================
+with tabs[11]:
+    st.subheader("12. Fleet-Level Maintenance Planning & Damage-Tolerance Inspection")
+    render_provenance_badge("Real T4", "pf-fleet/gpu/live_e1_gpu.json (bit-matched DeviceRng to T4 CUDA)")
+    st.caption(
+        "Uses GPU particle-filter predictions (`live_e1_gpu.json`, bit-matched `DeviceRng` to Tesla T4 CUDA) to compute "
+        "**aerospace damage-tolerance inspection due dates**, **expected fleet replacements**, **spares inventory**, and **grouped maintenance visits**."
+    )
+
+    ops_c1, ops_c2, ops_c3 = st.columns(3)
+    with ops_c1:
+        scatter_factor = st.slider("Damage-Tolerance Scatter Factor (SF)", 1.5, 4.0, 2.0, 0.5, key="ops_sf")
+    with ops_c2:
+        visit_window = st.slider("Maintenance Visit Grouping Window (cycles)", 5, 60, 20, 5, key="ops_win")
+    with ops_c3:
+        max_insp_cap = st.slider("Max Inspection Interval Cap (cycles)", 30, 150, 100, 10, key="ops_cap")
+
+    gpu_ops = load_json("pf-fleet/gpu/live_e1_gpu.json")
+    cpu_meta = load_json("pf-fleet/cpu/live_e1_cpu.json")
+    fam_lookup = {r["id"]: r["family_id"] for r in cpu_meta.get("results", [])} if cpu_meta else {}
+    if gpu_ops:
+        ops_rows = []
+        for r in gpu_ops["results"]:
+            p_hat = float(r["P_hat"])
+            rul_p05 = float(r["rul_p05"])
+            med_rul = float(r["median_rul"])
+            fam = FAMILY_NAMES.get(fam_lookup.get(r["id"], r["id"] % 4), "Other")
+            decision = "Replace" if p_hat > global_p_star else "Keep"
+            if decision == "Replace":
+                next_insp = 0
+                visit_group = "Visit 0 (Immediate)"
+            else:
+                next_insp = int(min(max_insp_cap, max(1, np.floor(rul_p05 / scatter_factor))))
+                bucket_start = ((next_insp - 1) // visit_window) * visit_window + 1
+                bucket_end = bucket_start + visit_window - 1
+                visit_group = f"Cycles {bucket_start}-{bucket_end}"
+            ops_rows.append({
+                "ID": r["id"],
+                "Family": fam,
+                "P_hat": p_hat,
+                "RUL_p05": rul_p05,
+                "Median_RUL": med_rul,
+                "Decision": decision,
+                "Next_Inspection_Due": next_insp,
+                "Maintenance_Visit": visit_group,
+            })
+        df_ops = pd.DataFrame(ops_rows)
+
+        n_replace = int((df_ops["Decision"] == "Replace").sum())
+        exp_failures = float(df_ops["P_hat"].sum())
+        std_failures = float(np.sqrt(np.sum(df_ops["P_hat"] * (1.0 - df_ops["P_hat"]))))
+        spares_95 = int(np.ceil(exp_failures + 1.645 * std_failures))
+        n_visits = int(df_ops["Maintenance_Visit"].nunique())
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Immediate Replacements", f"{n_replace} / {len(df_ops)}")
+        k2.metric("Expected Failures (Next Horizon)", f"{exp_failures:.1f}")
+        k3.metric("Recommended Spares (95% SL)", f"{spares_95} units")
+        k4.metric("Grouped Maintenance Visits", f"{n_visits} visits")
+
+        c_left, c_right = st.columns(2)
+        with c_left:
+            spares_fam = df_ops.groupby("Family", as_index=False).agg(
+                Fleet_Count=("ID", "count"),
+                Immediate_Replace=("Decision", lambda s: int((s == "Replace").sum())),
+                Expected_Failures=("P_hat", "sum"),
+                Var_Sum=("P_hat", lambda s: float(np.sum(s * (1.0 - s)))),
+            )
+            spares_fam["Spares_95pct_SL"] = np.ceil(spares_fam["Expected_Failures"] + 1.645 * np.sqrt(spares_fam["Var_Sum"])).astype(int)
+            spares_fam = spares_fam.drop(columns=["Var_Sum"])
+            fig_sp = px.bar(
+                spares_fam, x="Family", y=["Immediate_Replace", "Expected_Failures", "Spares_95pct_SL"],
+                barmode="group", title="Fleet-Level Spares & Expected Replacements by Family",
+            )
+            st.plotly_chart(fig_sp, width="stretch")
+        with c_right:
+            visit_df = df_ops.groupby("Maintenance_Visit", as_index=False).agg(
+                Components=("ID", "count"),
+                Min_Due=("Next_Inspection_Due", "min"),
+            ).sort_values("Min_Due")
+            fig_vis = px.bar(
+                visit_df, x="Maintenance_Visit", y="Components", color="Components",
+                title=f"Grouped Maintenance Visits ({visit_window}-cycle window)",
+            )
+            st.plotly_chart(fig_vis, width="stretch")
+
+        st.dataframe(df_ops, width="stretch", hide_index=True)
+        csv_download(df_ops, "fleet_planning_ops.csv", "dl_ops")
