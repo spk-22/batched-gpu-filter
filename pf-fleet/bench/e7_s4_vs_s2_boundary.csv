@@ -1,0 +1,13 @@
+M,T_s,Budget_M_Steps,S2_Nu,S2_Err_Pct,S2_Miss_Pct,S4_MeanNu,S4_Err_Pct,S4_Miss_Pct,Regime
+100,0.1,25.84,19,4.0,0.0,10.2,3.0,0.0,S4_Full_Beats_or_Matches_S2
+100,0.25,65.67,48,3.0,0.0,10.2,3.0,0.0,S4_Full_Beats_or_Matches_S2
+100,0.5,132.04,50,3.0,0.0,10.2,3.0,0.0,S4_Full_Beats_or_Matches_S2
+100,1.0,264.79,50,3.0,0.0,10.2,3.0,0.0,S4_Full_Beats_or_Matches_S2
+300,0.1,24.43,6,2.67,0.0,4.24,3.0,0.0,S4_Full
+300,0.25,64.25,15,3.0,0.0,8.78,2.67,0.0,S4_Full_Beats_or_Matches_S2
+300,0.5,130.63,32,2.67,0.0,8.78,2.67,0.0,S4_Full_Beats_or_Matches_S2
+300,1.0,263.38,50,2.67,0.0,8.78,2.67,0.0,S4_Full_Beats_or_Matches_S2
+1000,0.1,19.47,1,2.0,0.0,1.0,2.0,0.0,S4_Full_Beats_or_Matches_S2
+1000,0.25,59.3,4,2.1,0.0,4.0,2.1,0.0,S4_Full_Beats_or_Matches_S2
+1000,0.5,125.67,9,2.0,0.0,7.52,1.9,0.0,S4_Full_Beats_or_Matches_S2
+1000,1.0,258.42,19,2.0,0.0,7.74,1.9,0.0,S4_Full_Beats_or_Matches_S2

@@ -121,6 +121,11 @@ int main(int argc, char* argv[]) {
     pf_gpu::BatchVariant batching = pf_gpu::BATCH_G1;
     std::string out_path = "pf-fleet/gpu/results_gpu.json";
     std::string csv_path = "pf-fleet/bench/gpu_benchmarks.csv";
+    std::string mode = "fixed";
+    std::string policy = "P5";
+    long long budget = 60000000LL;
+    int Nu0 = 4;
+    int Rmax = 6;
     uint64_t base_seed = 42ULL;
 
     for (int i = 1; i < argc; ++i) {
@@ -138,6 +143,11 @@ int main(int argc, char* argv[]) {
             batching = (b == "G0") ? pf_gpu::BATCH_G0 : pf_gpu::BATCH_G1;
         }
         else if (arg == "--fp32") fp32 = true;
+        else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
+        else if (arg == "--policy" && i + 1 < argc) policy = argv[++i];
+        else if (arg == "--budget" && i + 1 < argc) budget = std::stoll(argv[++i]);
+        else if (arg == "--Nu0" && i + 1 < argc) Nu0 = std::stoi(argv[++i]);
+        else if (arg == "--Rmax" && i + 1 < argc) Rmax = std::stoi(argv[++i]);
         else if (arg == "--output" && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--csv" && i + 1 < argc) csv_path = argv[++i];
         else if (arg == "--seed" && i + 1 < argc) base_seed = std::stoull(argv[++i]);
@@ -146,7 +156,7 @@ int main(int argc, char* argv[]) {
     std::cout << "========================================================\n";
     std::cout << "Batched GPU Prognostics Engine (M1/M2, G0/G1)\n";
     std::cout << "Fleet file : " << fleet_path << "\n";
-    std::cout << "Config     : Nx=" << Nx << ", Nu=" << Nu 
+    std::cout << "Config     : Mode=" << mode << ", Nx=" << Nx << ", Nu=" << Nu 
               << ", Precision=" << (fp32 ? "FP32" : "FP64")
               << ", Mapping=" << (mapping == pf_gpu::MAP_M1 ? "M1" : "M2")
               << ", Batch=" << (batching == pf_gpu::BATCH_G1 ? "G1_Batched" : "G0_PerComp") << "\n";
@@ -168,8 +178,55 @@ int main(int argc, char* argv[]) {
     cfg.use_fp32 = fp32;
 
     pf_gpu::GpuEngineSimulator sim(cfg);
+
+    if (mode == "rounds") {
+        auto rres = sim.run_rounds(meta, observations, policy, budget, Nu0, Rmax, 2.63826, 64, 128, 45, base_seed);
+        int dec_err = 0;
+        for (size_t i = 0; i < meta.size(); ++i) {
+            int d_true = (meta[i].true_rul <= meta[i].tau_i) ? 1 : 0;
+            if (rres.stats[i].decision != d_true) dec_err++;
+        }
+        double err_rate = static_cast<double>(dec_err) / meta.size();
+        std::cout << "Rounds Policy " << policy
+                  << " | PredictSteps=" << rres.total_predict_steps
+                  << " | MeanNu=" << rres.mean_nu
+                  << " | DecErr=" << err_rate * 100.0 << "%"
+                  << " | Undec=" << rres.undecided_rate * 100.0 << "%"
+                  << " | WallTime=" << rres.total_time_sec << "s\n";
+
+        std::ofstream out(out_path);
+        out << "{\n  \"mode\": \"rounds\",\n  \"policy\": \"" << policy << "\",\n"
+            << "  \"fleet_size\": " << meta.size() << ",\n"
+            << "  \"total_filter_steps\": " << rres.total_filter_steps << ",\n"
+            << "  \"total_predict_steps\": " << rres.total_predict_steps << ",\n"
+            << "  \"filter_time_sec\": " << rres.filter_time_sec << ",\n"
+            << "  \"predict_time_sec\": " << rres.predict_time_sec << ",\n"
+            << "  \"wall_time_sec\": " << rres.total_time_sec << ",\n"
+            << "  \"mean_nu\": " << rres.mean_nu << ",\n"
+            << "  \"undecided_rate\": " << rres.undecided_rate << ",\n"
+            << "  \"decision_error_rate\": " << err_rate << ",\n"
+            << "  \"rounds_executed\": " << rres.rounds_executed << ",\n"
+            << "  \"results\": [\n";
+        for (size_t i = 0; i < rres.stats.size(); ++i) {
+            const auto& s = rres.stats[i];
+            out << "    {\"id\": " << s.id
+                << ", \"P_hat\": " << s.P_hat
+                << ", \"SE_cluster\": " << s.SE_cluster
+                << ", \"sigma_b2\": " << s.sigma_b2
+                << ", \"sigma_w2\": " << s.sigma_w2
+                << ", \"allocated_nu\": " << rres.allocated_nu[i]
+                << ", \"is_decided\": " << s.is_decided
+                << ", \"decision\": " << s.decision
+                << "}" << (i + 1 < rres.stats.size() ? "," : "") << "\n";
+        }
+        out << "  ]\n}\n";
+        out.close();
+        return 0;
+    }
+
     std::vector<pf_gpu::DeviceComponentStats> stats;
-    auto timing = sim.run_fleet(meta, observations, stats, base_seed);
+    auto timing = fp32 ? sim.run_fleet_fp32(meta, observations, stats, base_seed)
+                       : sim.run_fleet(meta, observations, stats, base_seed);
 
     double throughput = timing.total_particle_steps / (timing.total_time_sec > 1e-9 ? timing.total_time_sec : 1e-9);
 

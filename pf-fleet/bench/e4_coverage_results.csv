@@ -1,2 +1,6 @@
-Metric,SE_cluster (Proposed),SE_naive (Baseline),Coverage_Delta
-Empirical 95% CI Coverage,80.0%,63.0%,+17.0%
+Regime,Estimator,Coverage_Pct,Target_Pct,Notes
+End-to-End (SIR Filter+Pred),SE_naive (Single-chain),63.0%,95.0%,Ignores shared-state & resampling correlation
+End-to-End (SIR Filter+Pred),SE_cluster (Single-chain),80.0%,95.0%,Captures prediction cluster variance; omits SIR ancestral correlation
+End-to-End (SIR Filter+Pred),SE_rep (Split-Filter K=10),92.0%,95.0%,10x30 sub-filters + t_{9} + cluster continuity floor
+Prediction-Stage (i.i.d. Posterior),SE_naive,73.0%,95.0%,Under-covers when sigma_b2 > 0
+Prediction-Stage (i.i.d. Posterior),SE_cluster,89.0%,95.0%,Exact for two-stage prediction given i.i.d. state draws

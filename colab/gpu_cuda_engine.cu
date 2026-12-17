@@ -19,6 +19,24 @@
 #include <vector>
 #include <algorithm>
 
+#if defined(__has_include)
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define PF_NVTX_PUSH(name) nvtxRangePushA(name)
+#define PF_NVTX_POP() nvtxRangePop()
+#elif __has_include(<nvToolsExt.h>)
+#include <nvToolsExt.h>
+#define PF_NVTX_PUSH(name) nvtxRangePushA(name)
+#define PF_NVTX_POP() nvtxRangePop()
+#else
+#define PF_NVTX_PUSH(name) ((void)0)
+#define PF_NVTX_POP() ((void)0)
+#endif
+#else
+#define PF_NVTX_PUSH(name) ((void)0)
+#define PF_NVTX_POP() ((void)0)
+#endif
+
 #define CUDA_CHECK(call) do {                                                 \
     cudaError_t err__ = (call);                                               \
     if (err__ != cudaSuccess) {                                               \
@@ -106,51 +124,76 @@ struct DeviceRng {
         z0 = r * cos(theta);
         z1 = r * sin(theta);
     }
+
+    __device__ __forceinline__ void normal2_t(float& z0, float& z1) {
+        float u1 = static_cast<float>(uniform());
+        float u2 = static_cast<float>(uniform());
+        float r = sqrtf(-2.0f * logf(u1 > 1e-7f ? u1 : 1e-7f));
+        float theta = 2.0f * 3.14159265358979323846f * u2;
+        z0 = r * cosf(theta);
+        z1 = r * sinf(theta);
+    }
+
+    __device__ __forceinline__ void normal2_t(double& z0, double& z1) {
+        normal2(z0, z1);
+    }
 };
 
-__device__ __forceinline__ void step_model_device(
-    int family_id, const double in_state[2], double out_state[2], const double noise[2], double dt
+template <typename Real>
+__device__ __forceinline__ void step_model_device_t(
+    int family_id, const Real in_state[2], Real out_state[2], const Real noise[2], Real dt
 ) {
     if (family_id == FAMILY_BATTERY) {
-        double cap = in_state[0];
-        double rate = in_state[1];
-        double new_rate = rate * (1.0 + 0.002 * dt) + noise[1];
-        if (new_rate < 1e-6) new_rate = 1e-6;
+        Real cap = in_state[0];
+        Real rate = in_state[1];
+        Real new_rate = rate * (Real(1.0) + Real(0.002) * dt) + noise[1];
+        if (new_rate < Real(1e-6)) new_rate = Real(1e-6);
         out_state[0] = cap - rate * dt + noise[0];
         out_state[1] = new_rate;
     } else if (family_id == FAMILY_BEARING) {
-        double h = in_state[0];
-        double beta = in_state[1];
-        double new_beta = beta + noise[1];
-        double new_h = h * exp(beta * dt) + noise[0];
-        if (new_h < 1e-4) new_h = 1e-4;
+        Real h = in_state[0];
+        Real beta = in_state[1];
+        Real new_beta = beta + noise[1];
+        Real new_h = h * exp(beta * dt) + noise[0];
+        if (new_h < Real(1e-4)) new_h = Real(1e-4);
         out_state[0] = new_h;
         out_state[1] = new_beta;
     } else if (family_id == FAMILY_TURBOFAN) {
-        double hi = in_state[0];
-        double rate = in_state[1];
-        double new_rate = rate * 1.001 + noise[1];
-        if (new_rate < 1e-6) new_rate = 1e-6;
+        Real hi = in_state[0];
+        Real rate = in_state[1];
+        Real new_rate = rate * Real(1.001) + noise[1];
+        if (new_rate < Real(1e-6)) new_rate = Real(1e-6);
         out_state[0] = hi - rate * dt + noise[0];
         out_state[1] = new_rate;
     } else { // FAMILY_CRACK
-        double a = in_state[0];
-        double sigma = in_state[1];
-        double a_safe = a > 1e-6 ? a : 1e-6;
-        double delta_k = sigma * sqrt(3.14159265358979323846 * a_safe) * 1.12;
-        if (delta_k < 0.1) delta_k = 0.1;
-        double da = 1.5e-11 * pow(delta_k, 3.2) * dt + noise[0];
-        if (da < 0.0) da = 0.0;
+        Real a = in_state[0];
+        Real sigma = in_state[1];
+        Real a_safe = a > Real(1e-6) ? a : Real(1e-6);
+        Real delta_k = sigma * sqrt(Real(3.14159265358979323846) * a_safe) * Real(1.12);
+        if (delta_k < Real(0.1)) delta_k = Real(0.1);
+        Real da = Real(1.5e-11) * pow(delta_k, Real(3.2)) * dt + noise[0];
+        if (da < Real(0.0)) da = Real(0.0);
         out_state[0] = a + da;
         out_state[1] = sigma + noise[1];
     }
 }
 
-__device__ __forceinline__ bool is_failed_device(int family_id, double state_val, double threshold) {
+__device__ __forceinline__ void step_model_device(
+    int family_id, const double in_state[2], double out_state[2], const double noise[2], double dt
+) {
+    step_model_device_t<double>(family_id, in_state, out_state, noise, dt);
+}
+
+template <typename Real>
+__device__ __forceinline__ bool is_failed_device_t(int family_id, Real state_val, Real threshold) {
     if (family_id == FAMILY_BATTERY || family_id == FAMILY_TURBOFAN) {
         return state_val <= threshold;
     }
     return state_val >= threshold;
+}
+
+__device__ __forceinline__ bool is_failed_device(int family_id, double state_val, double threshold) {
+    return is_failed_device_t<double>(family_id, state_val, threshold);
 }
 
 // 1. Initialize particles on GPU
@@ -477,7 +520,7 @@ __global__ void k_aggregate_anova(
     double SE_naive = sqrt((P_hat * (1.0 - P_hat)) / (Nx * Nu) > 0.0 ? (P_hat * (1.0 - P_hat)) / (Nx * Nu) : 0.0);
 
     if (SE_cluster < 1e-7) {
-        double p_adj = (sum_p * Nu + 0.5) / (Nx * Nu + 1.0);
+        double p_adj = (sum_p + 0.5) / (Nx + 1.0);
         SE_cluster = sqrt(p_adj * (1.0 - p_adj) / Nx);
     }
 
@@ -488,6 +531,320 @@ __global__ void k_aggregate_anova(
     d_stats[c].SE_cluster = SE_cluster;
     d_stats[c].SE_naive = SE_naive;
     d_stats[c].decision = (P_hat > m.p_star) ? 1 : 0;
+}
+
+// =====================================================================
+// True FP32 (float) & Round-Based Sampler Kernels
+// =====================================================================
+template <typename Real>
+__global__ void k_init_particles_t(
+    int total_particles,
+    const int* d_particle_to_comp,
+    const DeviceComponentMeta* d_meta,
+    Real* d_x0, Real* d_x1, Real* d_w,
+    uint64_t seed
+) {
+    int g_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g_idx >= total_particles) return;
+
+    int comp_idx = d_particle_to_comp[g_idx];
+    const DeviceComponentMeta& m = d_meta[comp_idx];
+    int local_j = g_idx - m.offset_Nx;
+
+    DeviceRng rng;
+    rng.init(seed, m.id, local_j, 0, 0);
+    Real z0, z1;
+    rng.normal2_t(z0, z1);
+
+    d_x0[g_idx] = static_cast<Real>(m.initial_state[0]) + z0 * static_cast<Real>(m.process_noise_std[0]) * Real(3.0);
+    d_x1[g_idx] = static_cast<Real>(m.initial_state[1]) + z1 * static_cast<Real>(m.process_noise_std[1]) * Real(3.0);
+    d_w[g_idx] = Real(1.0) / static_cast<Real>(m.Nx);
+}
+
+template <typename Real>
+__global__ void k_filter_step_batched_t(
+    int total_particles,
+    const int* d_particle_to_comp,
+    const DeviceComponentMeta* d_meta,
+    const Real* d_obs_flat,
+    const int* d_obs_offsets,
+    const int* d_obs_lengths,
+    int step_idx,
+    Real* d_x0, Real* d_x1, Real* d_w,
+    uint64_t seed
+) {
+    int g_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g_idx >= total_particles) return;
+
+    int comp_idx = d_particle_to_comp[g_idx];
+    if (step_idx >= d_obs_lengths[comp_idx]) return;
+
+    const DeviceComponentMeta& m = d_meta[comp_idx];
+    Real obs = d_obs_flat[d_obs_offsets[comp_idx] + step_idx];
+
+    DeviceRng rng;
+    rng.init(seed, m.id, g_idx, 0, step_idx);
+    Real z0, z1;
+    rng.normal2_t(z0, z1);
+    Real noise[2] = { z0 * static_cast<Real>(m.process_noise_std[0]), z1 * static_cast<Real>(m.process_noise_std[1]) };
+
+    Real in_s[2] = { d_x0[g_idx], d_x1[g_idx] };
+    Real out_s[2];
+    step_model_device_t<Real>(m.family_id, in_s, out_s, noise, static_cast<Real>(m.dt));
+
+    d_x0[g_idx] = out_s[0];
+    d_x1[g_idx] = out_s[1];
+
+    Real diff = obs - out_s[0];
+    Real sig = static_cast<Real>(m.measurement_noise_std);
+    Real inv_two_sig_sq = Real(1.0) / (Real(2.0) * sig * sig);
+    Real norm_factor = Real(1.0) / (sqrt(Real(2.0) * Real(3.14159265358979323846)) * sig);
+    Real eps = sizeof(Real) == 4 ? Real(1e-30f) : Real(1e-300);
+    Real likelihood = norm_factor * exp(-(diff * diff) * inv_two_sig_sq) + eps;
+    d_w[g_idx] *= likelihood;
+}
+
+template <typename Real>
+__global__ void k_resample_batched_t(
+    int num_components,
+    const DeviceComponentMeta* d_meta,
+    const int* d_obs_lengths,
+    int step_idx,
+    Real* d_x0, Real* d_x1, Real* d_w,
+    Real* d_scratch_x0, Real* d_scratch_x1,
+    uint64_t seed
+) {
+    int comp_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (comp_idx >= num_components) return;
+    if (step_idx >= d_obs_lengths[comp_idx]) return;
+
+    const DeviceComponentMeta& m = d_meta[comp_idx];
+    int off = m.offset_Nx;
+    int Nx = m.Nx;
+    Real eps = sizeof(Real) == 4 ? Real(1e-30f) : Real(1e-300);
+
+    Real sum_w = Real(0.0);
+    for (int j = 0; j < Nx; ++j) sum_w += d_w[off + j];
+    Real inv_sum_w = Real(1.0) / (sum_w > eps ? sum_w : eps);
+
+    Real sum_sq = Real(0.0);
+    for (int j = 0; j < Nx; ++j) {
+        d_w[off + j] *= inv_sum_w;
+        Real w = d_w[off + j];
+        sum_sq += w * w;
+    }
+    Real ess = Real(1.0) / (sum_sq > eps ? sum_sq : eps);
+    if (ess >= static_cast<Real>(Nx) * Real(0.5)) return;
+
+    DeviceRng rng;
+    rng.init(seed, m.id, 0, 0, step_idx);
+    Real u0 = static_cast<Real>(rng.uniform()) / static_cast<Real>(Nx);
+
+    Real cumsum = d_w[off];
+    int idx = 0;
+    for (int j = 0; j < Nx; ++j) {
+        Real target = u0 + static_cast<Real>(j) / static_cast<Real>(Nx);
+        while (target > cumsum && idx < Nx - 1) {
+            idx++;
+            cumsum += d_w[off + idx];
+        }
+        d_scratch_x0[off + j] = d_x0[off + idx];
+        d_scratch_x1[off + j] = d_x1[off + idx];
+    }
+    for (int j = 0; j < Nx; ++j) {
+        d_x0[off + j] = d_scratch_x0[off + j];
+        d_x1[off + j] = d_scratch_x1[off + j];
+        d_w[off + j] = Real(1.0) / static_cast<Real>(Nx);
+    }
+}
+
+template <typename Real>
+__global__ void k_predict_m1_t(
+    int total_particles,
+    const int* d_particle_to_comp,
+    const DeviceComponentMeta* d_meta,
+    const Real* d_x0, const Real* d_x1,
+    int max_horizon,
+    int Nu,
+    double* d_pj,
+    int* d_ruls,
+    uint64_t seed
+) {
+    int global_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane_id = threadIdx.x & 31;
+    if (global_warp_id >= total_particles) return;
+
+    int comp_idx = d_particle_to_comp[global_warp_id];
+    const DeviceComponentMeta& m = d_meta[comp_idx];
+    int local_j = global_warp_id - m.offset_Nx;
+
+    Real s0 = d_x0[global_warp_id];
+    Real s1 = d_x1[global_warp_id];
+    Real pstd0 = static_cast<Real>(m.process_noise_std[0]);
+    Real pstd1 = static_cast<Real>(m.process_noise_std[1]);
+    Real dt = static_cast<Real>(m.dt);
+    Real thresh = static_cast<Real>(m.threshold);
+
+    int fail_total = 0;
+    for (int k_base = 0; k_base < Nu; k_base += 32) {
+        int k = k_base + lane_id;
+        int failed = 0;
+        if (k < Nu) {
+            DeviceRng rng;
+            rng.init(seed, m.id, local_j, k, 0);
+            Real s[2] = { s0, s1 };
+            int rul = max_horizon;
+            for (int h = 1; h <= max_horizon; ++h) {
+                Real z0, z1;
+                rng.normal2_t(z0, z1);
+                Real noise[2] = { z0 * pstd0, z1 * pstd1 };
+                Real next_s[2];
+                step_model_device_t<Real>(m.family_id, s, next_s, noise, dt);
+                s[0] = next_s[0];
+                s[1] = next_s[1];
+                if (is_failed_device_t<Real>(m.family_id, s[0], thresh)) {
+                    rul = h;
+                    break;
+                }
+            }
+            d_ruls[global_warp_id * Nu + k] = rul;
+            failed = (rul <= m.tau_i) ? 1 : 0;
+        }
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, failed);
+        fail_total += __popc(mask);
+    }
+
+    if (lane_id == 0) {
+        d_pj[global_warp_id] = static_cast<double>(fail_total) / Nu;
+    }
+}
+
+template <typename Real>
+__global__ void k_predict_m2_t(
+    int total_particles,
+    const int* d_particle_to_comp,
+    const DeviceComponentMeta* d_meta,
+    const Real* d_x0, const Real* d_x1,
+    int max_horizon,
+    int Nu,
+    int* d_ruls,
+    uint64_t seed
+) {
+    long long tid = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    long long total_trajs = static_cast<long long>(total_particles) * Nu;
+    if (tid >= total_trajs) return;
+
+    int k = static_cast<int>(tid / total_particles);
+    int g_idx = static_cast<int>(tid % total_particles);
+
+    int comp_idx = d_particle_to_comp[g_idx];
+    const DeviceComponentMeta& m = d_meta[comp_idx];
+    int local_j = g_idx - m.offset_Nx;
+
+    DeviceRng rng;
+    rng.init(seed, m.id, local_j, k, 0);
+    Real s[2] = { d_x0[g_idx], d_x1[g_idx] };
+    Real pstd0 = static_cast<Real>(m.process_noise_std[0]);
+    Real pstd1 = static_cast<Real>(m.process_noise_std[1]);
+    Real dt = static_cast<Real>(m.dt);
+    Real thresh = static_cast<Real>(m.threshold);
+    int rul = max_horizon;
+
+    for (int h = 1; h <= max_horizon; ++h) {
+        Real z0, z1;
+        rng.normal2_t(z0, z1);
+        Real noise[2] = { z0 * pstd0, z1 * pstd1 };
+        Real next_s[2];
+        step_model_device_t<Real>(m.family_id, s, next_s, noise, dt);
+        s[0] = next_s[0];
+        s[1] = next_s[1];
+        if (is_failed_device_t<Real>(m.family_id, s[0], thresh)) {
+            rul = h;
+            break;
+        }
+    }
+    d_ruls[g_idx * Nu + k] = rul;
+}
+
+// Prefix-summed batched round kernel (C1+C2): 1 warp per active particle across all undecided components
+template <typename Real>
+__global__ void k_predict_rounds_m1_t(
+    int total_active_particles,
+    const int* d_active_particle_to_slot, // [total_active_particles] -> slot in active list
+    const int* d_active_comp_ids,         // [num_active_comps]
+    const int* d_active_particle_offsets, // [num_active_comps] prefix sum of Nx
+    const int* d_active_nu_start,         // [num_active_comps]
+    const int* d_active_nu_add,           // [num_active_comps]
+    const DeviceComponentMeta* d_meta,
+    const Real* d_x0, const Real* d_x1,
+    int max_horizon,
+    int* d_fail_counts,                   // [total_particles] accumulated across rounds
+    double* d_pj,                         // [total_particles] updated failure rate
+    unsigned long long* d_round_steps,    // [1] actual simulated steps
+    uint64_t seed
+) {
+    int global_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane_id = threadIdx.x & 31;
+    if (global_warp_id >= total_active_particles) return;
+
+    int slot = d_active_particle_to_slot[global_warp_id];
+    int comp_idx = d_active_comp_ids[slot];
+    const DeviceComponentMeta& m = d_meta[comp_idx];
+    int local_j = global_warp_id - d_active_particle_offsets[slot];
+    int g_idx = m.offset_Nx + local_j;
+
+    int nu_start = d_active_nu_start[slot];
+    int nu_add = d_active_nu_add[slot];
+    int nu_total = nu_start + nu_add;
+
+    Real s0 = d_x0[g_idx];
+    Real s1 = d_x1[g_idx];
+    Real pstd0 = static_cast<Real>(m.process_noise_std[0]);
+    Real pstd1 = static_cast<Real>(m.process_noise_std[1]);
+    Real dt = static_cast<Real>(m.dt);
+    Real thresh = static_cast<Real>(m.threshold);
+
+    int fail_new = 0;
+    unsigned long long lane_steps = 0;
+    for (int dk_base = 0; dk_base < nu_add; dk_base += 32) {
+        int dk = dk_base + lane_id;
+        int failed = 0;
+        if (dk < nu_add) {
+            int k = nu_start + dk;
+            DeviceRng rng;
+            rng.init(seed, m.id, local_j, k, 0);
+            Real s[2] = { s0, s1 };
+            int rul = max_horizon;
+            for (int h = 1; h <= max_horizon; ++h) {
+                Real z0, z1;
+                rng.normal2_t(z0, z1);
+                Real noise[2] = { z0 * pstd0, z1 * pstd1 };
+                Real next_s[2];
+                step_model_device_t<Real>(m.family_id, s, next_s, noise, dt);
+                s[0] = next_s[0];
+                s[1] = next_s[1];
+                if (is_failed_device_t<Real>(m.family_id, s[0], thresh)) {
+                    rul = h;
+                    break;
+                }
+            }
+            lane_steps += static_cast<unsigned long long>(rul);
+            failed = (rul <= m.tau_i) ? 1 : 0;
+        }
+        unsigned mask = __ballot_sync(0xFFFFFFFFu, failed);
+        fail_new += __popc(mask);
+    }
+
+    // Warp reduce lane_steps
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        lane_steps += __shfl_down_sync(0xFFFFFFFFu, lane_steps, offset);
+    }
+    if (lane_id == 0) {
+        int total_f = d_fail_counts[g_idx] + fail_new;
+        d_fail_counts[g_idx] = total_f;
+        d_pj[g_idx] = static_cast<double>(total_f) / nu_total;
+        atomicAdd(d_round_steps, lane_steps);
+    }
 }
 
 } // namespace pf_cuda
@@ -605,6 +962,11 @@ int main(int argc, char* argv[]) {
     pf_cuda::BatchVariant batching = pf_cuda::BATCH_G1;
     std::string out_path = "results_cuda.json";
     std::string csv_path = "cuda_benchmarks.csv";
+    std::string mode = "fixed";
+    std::string policy = "P5";
+    long long budget = 60000000LL;
+    int Nu0 = 4;
+    int Rmax = 6;
     uint64_t seed = 42;
 
     for (int i = 1; i < argc; ++i) {
@@ -622,6 +984,11 @@ int main(int argc, char* argv[]) {
             batching = (b == "G0" || b == "g0") ? pf_cuda::BATCH_G0 : pf_cuda::BATCH_G1;
         }
         else if (arg == "--fp32") fp32 = true;
+        else if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
+        else if (arg == "--policy" && i + 1 < argc) policy = argv[++i];
+        else if (arg == "--budget" && i + 1 < argc) budget = std::stoll(argv[++i]);
+        else if (arg == "--Nu0" && i + 1 < argc) Nu0 = std::stoi(argv[++i]);
+        else if (arg == "--Rmax" && i + 1 < argc) Rmax = std::stoi(argv[++i]);
         else if (arg == "--output" && i + 1 < argc) out_path = argv[++i];
         else if (arg == "--csv" && i + 1 < argc) csv_path = argv[++i];
         else if (arg == "--seed" && i + 1 < argc) seed = std::stoull(argv[++i]);
@@ -706,6 +1073,330 @@ int main(int argc, char* argv[]) {
     int threads = 256;
     int blocks_particles = (total_particles + threads - 1) / threads;
     int blocks_comps = (num_comps + threads - 1) / threads;
+
+    // True FP32 path: native 32-bit float arrays and kernels
+    if (fp32 && mode == "fixed") {
+        std::vector<float> h_obs_flat_f(h_obs_flat.size());
+        for (size_t i = 0; i < h_obs_flat.size(); ++i) h_obs_flat_f[i] = static_cast<float>(h_obs_flat[i]);
+        float *d_obs_f = nullptr, *d_x0_f = nullptr, *d_x1_f = nullptr, *d_w_f = nullptr, *d_scr0_f = nullptr, *d_scr1_f = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_obs_f, std::max<size_t>(1, h_obs_flat_f.size()) * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x0_f, total_particles * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_x1_f, total_particles * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_w_f, total_particles * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_scr0_f, total_particles * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_scr1_f, total_particles * sizeof(float)));
+        if (!h_obs_flat_f.empty()) {
+            CUDA_CHECK(cudaMemcpy(d_obs_f, h_obs_flat_f.data(), h_obs_flat_f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+
+        pf_cuda::k_init_particles_t<float><<<blocks_particles, threads>>>(
+            total_particles, d_particle_to_comp, d_meta, d_x0_f, d_x1_f, d_w_f, seed
+        );
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        CUDA_CHECK(cudaEventRecord(ev_start));
+        PF_NVTX_PUSH("Filter_FP32");
+        for (int step = 0; step < max_steps; ++step) {
+            pf_cuda::k_filter_step_batched_t<float><<<blocks_particles, threads>>>(
+                total_particles, d_particle_to_comp, d_meta,
+                d_obs_f, d_obs_offsets, d_obs_lengths, step, d_x0_f, d_x1_f, d_w_f, seed
+            );
+            pf_cuda::k_resample_batched_t<float><<<blocks_comps, threads>>>(
+                num_comps, d_meta, d_obs_lengths, step, d_x0_f, d_x1_f, d_w_f, d_scr0_f, d_scr1_f, seed
+            );
+        }
+        PF_NVTX_POP();
+        CUDA_CHECK(cudaEventRecord(ev_after_filter));
+
+        PF_NVTX_PUSH("Predict_FP32");
+        if (mapping == pf_cuda::MAP_M1) {
+            int warps_per_block = threads / 32;
+            int blocks_m1 = (total_particles + warps_per_block - 1) / warps_per_block;
+            pf_cuda::k_predict_m1_t<float><<<blocks_m1, threads>>>(
+                total_particles, d_particle_to_comp, d_meta, d_x0_f, d_x1_f, max_horizon, Nu, d_pj, d_ruls, seed
+            );
+        } else {
+            long long total_trajs = static_cast<long long>(total_particles) * Nu;
+            long long blocks_m2 = (total_trajs + threads - 1) / threads;
+            pf_cuda::k_predict_m2_t<float><<<static_cast<int>(blocks_m2), threads>>>(
+                total_particles, d_particle_to_comp, d_meta, d_x0_f, d_x1_f, max_horizon, Nu, d_ruls, seed
+            );
+            pf_cuda::k_compute_pj_from_ruls<<<blocks_particles, threads>>>(
+                total_particles, d_particle_to_comp, d_meta, Nu, d_ruls, d_pj
+            );
+        }
+        PF_NVTX_POP();
+        CUDA_CHECK(cudaEventRecord(ev_after_predict));
+
+        PF_NVTX_PUSH("Aggregate_FP32");
+        pf_cuda::k_aggregate_anova<<<blocks_comps, threads>>>(num_comps, d_meta, d_pj, d_stats);
+        PF_NVTX_POP();
+        CUDA_CHECK(cudaEventRecord(ev_after_agg));
+        CUDA_CHECK(cudaEventSynchronize(ev_after_agg));
+
+        float ms_f = 0.0f, ms_p = 0.0f, ms_a = 0.0f, ms_t = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms_f, ev_start, ev_after_filter));
+        CUDA_CHECK(cudaEventElapsedTime(&ms_p, ev_after_filter, ev_after_predict));
+        CUDA_CHECK(cudaEventElapsedTime(&ms_a, ev_after_predict, ev_after_agg));
+        CUDA_CHECK(cudaEventElapsedTime(&ms_t, ev_start, ev_after_agg));
+
+        std::vector<pf_cuda::DeviceComponentStats> h_stats(num_comps);
+        std::vector<int> h_ruls(static_cast<size_t>(total_particles) * Nu);
+        CUDA_CHECK(cudaMemcpy(h_stats.data(), d_stats, num_comps * sizeof(pf_cuda::DeviceComponentStats), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_ruls.data(), d_ruls, h_ruls.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        for (int c = 0; c < num_comps; ++c) {
+            size_t base = static_cast<size_t>(meta[c].offset_Nx) * Nu;
+            size_t cnt = static_cast<size_t>(Nx) * Nu;
+            std::vector<int> r_copy(h_ruls.begin() + base, h_ruls.begin() + base + cnt);
+            std::sort(r_copy.begin(), r_copy.end());
+            h_stats[c].median_rul = r_copy[cnt / 2];
+            h_stats[c].rul_p05 = r_copy[static_cast<size_t>(cnt * 0.05)];
+            h_stats[c].rul_p95 = r_copy[static_cast<size_t>(cnt * 0.95)];
+        }
+        int padded_Nu = ((Nu + 31) / 32) * 32;
+        double warp_eff = (mapping == pf_cuda::MAP_M1) ? (static_cast<double>(Nu) / padded_Nu) : 1.0;
+        long long filter_steps = 0;
+        for (int c = 0; c < num_comps; ++c) filter_steps += static_cast<long long>(h_obs_lengths[c]) * Nx;
+        long long predict_steps = static_cast<long long>(total_particles) * Nu * 45;
+        double total_sec = ms_t / 1000.0;
+        double throughput = (filter_steps + predict_steps) / (total_sec > 1e-9 ? total_sec : 1e-9);
+        std::cout << "\nCUDA True-FP32 Execution Summary:\n"
+                  << "  Total GPU Time : " << total_sec << " s (Filter " << ms_f/1000.0 << "s, Predict " << ms_p/1000.0 << "s)\n"
+                  << "  Throughput     : " << throughput << " particle-steps/sec\n";
+
+        std::ofstream out(out_path);
+        out << "{\n  \"fleet_size\": " << num_comps << ",\n  \"gpu_device\": \"" << prop.name << "\",\n"
+            << "  \"Nx\": " << Nx << ",\n  \"Nu\": " << Nu << ",\n"
+            << "  \"mapping\": \"" << (mapping == pf_cuda::MAP_M1 ? "M1" : "M2") << "\",\n"
+            << "  \"batching\": \"" << (batching == pf_cuda::BATCH_G1 ? "G1" : "G0") << "\",\n"
+            << "  \"precision\": \"FP32_TRUE\",\n"
+            << "  \"wall_time_sec\": " << total_sec << ",\n"
+            << "  \"filter_time_sec\": " << ms_f / 1000.0 << ",\n"
+            << "  \"predict_time_sec\": " << ms_p / 1000.0 << ",\n"
+            << "  \"aggregate_time_sec\": " << ms_a / 1000.0 << ",\n"
+            << "  \"warp_efficiency\": " << warp_eff << ",\n  \"results\": [\n";
+        for (int i = 0; i < num_comps; ++i) {
+            const auto& s = h_stats[i];
+            out << "    {\"id\": " << s.id << ", \"P_hat\": " << s.P_hat << ", \"SE_cluster\": " << s.SE_cluster
+                << ", \"SE_naive\": " << s.SE_naive << ", \"sigma_b2\": " << s.sigma_b2 << ", \"sigma_w2\": " << s.sigma_w2
+                << ", \"median_rul\": " << s.median_rul << ", \"rul_p05\": " << s.rul_p05 << ", \"rul_p95\": " << s.rul_p95
+                << ", \"decision\": " << s.decision << "}" << (i + 1 < num_comps ? "," : "") << "\n";
+        }
+        out << "  ]\n}\n";
+        out.close();
+
+        bool write_header = !std::ifstream(csv_path).good();
+        std::ofstream csv(csv_path, std::ios::app);
+        if (write_header) {
+            csv << "fleet_size,gpu_device,Nx,Nu,mapping,batching,precision,filter_sec,predict_sec,aggregate_sec,total_sec,warp_efficiency,throughput\n";
+        }
+        csv << num_comps << ",\"" << prop.name << "\"," << Nx << "," << Nu << ","
+            << (mapping == pf_cuda::MAP_M1 ? "M1" : "M2") << ","
+            << (batching == pf_cuda::BATCH_G1 ? "G1" : "G0") << ",FP32_TRUE,"
+            << ms_f / 1000.0 << "," << ms_p / 1000.0 << "," << ms_a / 1000.0 << ","
+            << total_sec << "," << warp_eff << "," << throughput << "\n";
+        csv.close();
+
+        cudaFree(d_obs_f); cudaFree(d_x0_f); cudaFree(d_x1_f); cudaFree(d_w_f); cudaFree(d_scr0_f); cudaFree(d_scr1_f);
+        cudaFree(d_meta); cudaFree(d_particle_to_comp); cudaFree(d_obs_offsets); cudaFree(d_obs_lengths);
+        cudaFree(d_obs_flat); cudaFree(d_x0); cudaFree(d_x1); cudaFree(d_w); cudaFree(d_scratch_x0);
+        cudaFree(d_scratch_x1); cudaFree(d_pj); cudaFree(d_ruls); cudaFree(d_stats);
+        return 0;
+    }
+
+    // Round-based decision-focused sampler (C1+C2) on real GPU kernels
+    if (mode == "rounds") {
+        pf_cuda::k_init_particles<<<blocks_particles, threads>>>(
+            total_particles, d_particle_to_comp, d_meta, d_x0, d_x1, d_w, seed
+        );
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(ev_start));
+
+        PF_NVTX_PUSH("Rounds_Filter");
+        for (int step = 0; step < max_steps; ++step) {
+            pf_cuda::k_filter_step_batched<<<blocks_particles, threads>>>(
+                total_particles, d_particle_to_comp, d_meta,
+                d_obs_flat, d_obs_offsets, d_obs_lengths,
+                step, fp32, d_x0, d_x1, d_w, seed
+            );
+            pf_cuda::k_resample_batched<<<blocks_comps, threads>>>(
+                num_comps, d_meta, d_obs_lengths, step,
+                d_x0, d_x1, d_w, d_scratch_x0, d_scratch_x1, seed
+            );
+        }
+        PF_NVTX_POP();
+        CUDA_CHECK(cudaEventRecord(ev_after_filter));
+
+        int *d_fail_counts = nullptr, *d_active_p2slot = nullptr, *d_active_comps = nullptr;
+        int *d_active_poff = nullptr, *d_active_nustart = nullptr, *d_active_nuadd = nullptr;
+        unsigned long long* d_round_steps = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_fail_counts, total_particles * sizeof(int)));
+        CUDA_CHECK(cudaMemset(d_fail_counts, 0, total_particles * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_active_p2slot, total_particles * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_active_comps, num_comps * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_active_poff, num_comps * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_active_nustart, num_comps * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_active_nuadd, num_comps * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_round_steps, sizeof(unsigned long long)));
+
+        std::vector<int> total_Nu(num_comps, 0);
+        std::vector<int> is_decided(num_comps, 0);
+        std::vector<double> h_pj(total_particles, 0.0);
+        std::vector<pf_cuda::DeviceComponentStats> h_stats(num_comps);
+        const double z_r = 2.63826;
+        const int Nu_max_round = 64, Nu_max_total = 128, est_horizon = 45;
+        long long budget_rem = budget;
+        long long total_predict_steps = 0;
+
+        auto launch_gpu_round = [&](const std::vector<int>& comp_ids, const std::vector<int>& nu_add) {
+            int n_act = static_cast<int>(comp_ids.size());
+            std::vector<int> h_poff(n_act), h_nustart(n_act), h_p2slot;
+            int tot_act_p = 0;
+            for (int s = 0; s < n_act; ++s) {
+                int c = comp_ids[s];
+                h_poff[s] = tot_act_p;
+                h_nustart[s] = total_Nu[c];
+                for (int j = 0; j < meta[c].Nx; ++j) h_p2slot.push_back(s);
+                tot_act_p += meta[c].Nx;
+            }
+            CUDA_CHECK(cudaMemcpy(d_active_comps, comp_ids.data(), n_act * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_active_poff, h_poff.data(), n_act * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_active_nustart, h_nustart.data(), n_act * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_active_nuadd, nu_add.data(), n_act * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_active_p2slot, h_p2slot.data(), tot_act_p * sizeof(int), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemset(d_round_steps, 0, sizeof(unsigned long long)));
+
+            int warps_per_block = threads / 32;
+            int blocks_r = (tot_act_p + warps_per_block - 1) / warps_per_block;
+            pf_cuda::k_predict_rounds_m1_t<double><<<blocks_r, threads>>>(
+                tot_act_p, d_active_p2slot, d_active_comps, d_active_poff,
+                d_active_nustart, d_active_nuadd, d_meta, d_x0, d_x1, max_horizon,
+                d_fail_counts, d_pj, d_round_steps, seed
+            );
+            unsigned long long h_rsteps = 0;
+            CUDA_CHECK(cudaMemcpy(&h_rsteps, d_round_steps, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_pj.data(), d_pj, total_particles * sizeof(double), cudaMemcpyDeviceToHost));
+            for (int s = 0; s < n_act; ++s) total_Nu[comp_ids[s]] += nu_add[s];
+            return static_cast<long long>(h_rsteps);
+        };
+
+        auto update_stats_host = [&](const std::vector<int>& comp_ids) {
+            for (int c : comp_ids) {
+                int off = meta[c].offset_Nx, cNx = meta[c].Nx, cNu = total_Nu[c];
+                double sum_p = 0.0;
+                for (int j = 0; j < cNx; ++j) sum_p += h_pj[off + j];
+                double P_hat = sum_p / cNx;
+                double sq = 0.0;
+                for (int j = 0; j < cNx; ++j) { double d = h_pj[off + j] - P_hat; sq += d * d; }
+                double var_pj = (cNx > 1) ? (sq / (cNx - 1)) : 0.0;
+                double MS_b = cNu * var_pj;
+                double MS_w = 0.0;
+                if (cNu > 1) {
+                    double sw = 0.0;
+                    for (int j = 0; j < cNx; ++j) sw += (h_pj[off + j] * (1.0 - h_pj[off + j]) * cNu) / (cNu - 1);
+                    MS_w = sw / cNx;
+                }
+                double sig_w2 = MS_w;
+                double diff = (MS_b - MS_w) / (cNu > 1 ? cNu : 1);
+                double sig_b2 = (diff > 1e-12) ? diff : 1e-12;
+                double SE_c = std::sqrt(var_pj / cNx > 0.0 ? var_pj / cNx : 0.0);
+                if (SE_c < 1e-7) {
+                    double p_adj = (sum_p + 0.5) / (cNx + 1.0);
+                    SE_c = std::sqrt(p_adj * (1.0 - p_adj) / cNx);
+                }
+                h_stats[c].id = meta[c].id;
+                h_stats[c].P_hat = P_hat;
+                h_stats[c].sigma_b2 = sig_b2;
+                h_stats[c].sigma_w2 = sig_w2;
+                h_stats[c].SE_cluster = SE_c;
+                h_stats[c].decision = (P_hat > meta[c].p_star) ? 1 : 0;
+                if (std::abs(P_hat - meta[c].p_star) > z_r * SE_c) is_decided[c] = 1;
+            }
+        };
+
+        PF_NVTX_PUSH("Rounds_Predict");
+        int nu_pilot = (policy == "P4" || policy == "P5") ? Nu0 : (policy == "P1" ? 50 : 20);
+        std::vector<int> all_c(num_comps), p_nu(num_comps, nu_pilot);
+        for (int c = 0; c < num_comps; ++c) all_c[c] = c;
+        long long ps = launch_gpu_round(all_c, p_nu);
+        total_predict_steps += ps;
+        budget_rem -= ps;
+        update_stats_host(all_c);
+
+        if (policy == "P4" || policy == "P5") {
+            for (int r = 1; r < Rmax && budget_rem > 0; ++r) {
+                struct Cand { long long cost; int c; int extra_nu; };
+                std::vector<Cand> cands;
+                for (int c = 0; c < num_comps; ++c) {
+                    if (is_decided[c] || total_Nu[c] >= Nu_max_total) continue;
+                    int extra_nu = 16;
+                    if (policy == "P5") {
+                        double delta = std::max(1e-4, std::abs(h_stats[c].P_hat - meta[c].p_star));
+                        double Vt = (delta / z_r) * (delta / z_r);
+                        double vb = h_stats[c].sigma_b2 / meta[c].Nx;
+                        if (vb >= Vt) extra_nu = Nu_max_round;
+                        else {
+                            double denom = meta[c].Nx * (Vt - vb);
+                            extra_nu = (denom <= 1e-12) ? Nu_max_round : std::min(Nu_max_round, std::max(1, static_cast<int>(std::ceil(h_stats[c].sigma_w2 / denom))));
+                        }
+                    }
+                    extra_nu = std::min(extra_nu, Nu_max_total - total_Nu[c]);
+                    if (extra_nu > 0) cands.push_back({static_cast<long long>(meta[c].Nx) * extra_nu * est_horizon, c, extra_nu});
+                }
+                if (cands.empty()) break;
+                std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.cost < b.cost; });
+                std::vector<int> rc, rnu;
+                for (const auto& cd : cands) {
+                    if (budget_rem >= cd.cost) { budget_rem -= cd.cost; rc.push_back(cd.c); rnu.push_back(cd.extra_nu); }
+                }
+                if (rc.empty()) break;
+                total_predict_steps += launch_gpu_round(rc, rnu);
+                update_stats_host(rc);
+            }
+        }
+        PF_NVTX_POP();
+        CUDA_CHECK(cudaEventRecord(ev_after_predict));
+        CUDA_CHECK(cudaEventSynchronize(ev_after_predict));
+
+        float ms_f = 0.0f, ms_p = 0.0f, ms_t = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms_f, ev_start, ev_after_filter));
+        CUDA_CHECK(cudaEventElapsedTime(&ms_p, ev_after_filter, ev_after_predict));
+        CUDA_CHECK(cudaEventElapsedTime(&ms_t, ev_start, ev_after_predict));
+
+        double sum_nu = 0.0;
+        int dec_err = 0, undec = 0;
+        for (int c = 0; c < num_comps; ++c) {
+            sum_nu += total_Nu[c];
+            if (!is_decided[c]) undec++;
+            if (h_stats[c].decision != ((meta[c].true_rul <= meta[c].tau_i) ? 1 : 0)) dec_err++;
+        }
+        std::cout << "CUDA Rounds " << policy << " | PredictSteps=" << total_predict_steps
+                  << " | MeanNu=" << sum_nu / num_comps << " | DecErr=" << 100.0 * dec_err / num_comps
+                  << "% | Undec=" << 100.0 * undec / num_comps << "% | Time=" << ms_t / 1000.0 << "s\n";
+
+        std::ofstream out(out_path);
+        out << "{\n  \"mode\": \"rounds\",\n  \"policy\": \"" << policy << "\",\n  \"gpu_device\": \"" << prop.name << "\",\n"
+            << "  \"fleet_size\": " << num_comps << ",\n  \"total_predict_steps\": " << total_predict_steps << ",\n"
+            << "  \"filter_time_sec\": " << ms_f / 1000.0 << ",\n  \"predict_time_sec\": " << ms_p / 1000.0 << ",\n"
+            << "  \"wall_time_sec\": " << ms_t / 1000.0 << ",\n  \"mean_nu\": " << sum_nu / num_comps << ",\n"
+            << "  \"undecided_rate\": " << static_cast<double>(undec) / num_comps << ",\n"
+            << "  \"decision_error_rate\": " << static_cast<double>(dec_err) / num_comps << ",\n  \"results\": [\n";
+        for (int i = 0; i < num_comps; ++i) {
+            const auto& s = h_stats[i];
+            out << "    {\"id\": " << s.id << ", \"P_hat\": " << s.P_hat << ", \"SE_cluster\": " << s.SE_cluster
+                << ", \"allocated_nu\": " << total_Nu[i] << ", \"decision\": " << s.decision << "}"
+                << (i + 1 < num_comps ? "," : "") << "\n";
+        }
+        out << "  ]\n}\n";
+        out.close();
+
+        cudaFree(d_fail_counts); cudaFree(d_active_p2slot); cudaFree(d_active_comps);
+        cudaFree(d_active_poff); cudaFree(d_active_nustart); cudaFree(d_active_nuadd); cudaFree(d_round_steps);
+        cudaFree(d_meta); cudaFree(d_particle_to_comp); cudaFree(d_obs_offsets); cudaFree(d_obs_lengths);
+        cudaFree(d_obs_flat); cudaFree(d_x0); cudaFree(d_x1); cudaFree(d_w); cudaFree(d_scratch_x0);
+        cudaFree(d_scratch_x1); cudaFree(d_pj); cudaFree(d_ruls); cudaFree(d_stats);
+        return 0;
+    }
 
     pf_cuda::k_init_particles<<<blocks_particles, threads>>>(
         total_particles, d_particle_to_comp, d_meta, d_x0, d_x1, d_w, seed

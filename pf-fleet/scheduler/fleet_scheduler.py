@@ -142,18 +142,37 @@ class FleetScheduler:
                 t_predict = (b_steps - budget_left) / self.cost_model.base_throughput
 
             elif policy == "S4":
-                # Proposed: budget-aware pilot Nu0 so pilot fits b_steps
-                max_nu0 = max(1, int(b_steps // max(1, self.M * self.cfg.full_Nx * 45)))
-                nu0_eff = min(4, max_nu0)
-                sampler_cfg = AllocationBudgetConfig(p_star=self.cfg.p_star, Nu0=nu0_eff)
-                sampler_s4 = DecisionFocusedSampler(sampler_cfg)
-                sampler_res = sampler_s4.run_round_sampler(self.fleet, policy="P5", total_step_budget=b_steps)
-                decisions = np.array(sampler_res["decisions"])
-                self.last_p_hat = np.array(sampler_res["P_hats"])
-                t_predict = sampler_res["total_steps_used"] / self.cost_model.base_throughput
-                allocated_Nu = np.array(sampler_res.get("allocated_Nu", [sampler_res["allocated_Nu_mean"]] * self.M))
-                undecided_count = int(sampler_res["undecided_rate"] * self.M)
-                self.staleness.fill(0)
+                # Proposed: budget-aware pilot Nu0 + confident-decision reuse when b_steps < 1-traj-all
+                cost_per_comp_nu1 = self.cfg.full_Nx * 45
+                if b_steps >= self.M * cost_per_comp_nu1:
+                    max_nu0 = max(1, int(b_steps // max(1, self.M * cost_per_comp_nu1)))
+                    nu0_eff = min(4, max_nu0)
+                    sampler_cfg = AllocationBudgetConfig(p_star=self.cfg.p_star, Nu0=nu0_eff)
+                    sampler_s4 = DecisionFocusedSampler(sampler_cfg)
+                    sampler_res = sampler_s4.run_round_sampler(self.fleet, policy="P5", total_step_budget=b_steps)
+                    decisions = np.array(sampler_res["decisions"])
+                    self.last_p_hat = np.array(sampler_res["P_hats"])
+                    t_predict = sampler_res["total_steps_used"] / self.cost_model.base_throughput
+                    allocated_Nu = np.array(sampler_res.get("allocated_Nu", [sampler_res["allocated_Nu_mean"]] * self.M))
+                    undecided_count = int(sampler_res["undecided_rate"] * self.M)
+                    self.staleness.fill(0)
+                else:
+                    # Sub-pilot budget regime: reuse confident prior decisions, pilot only uncertain/stale subset
+                    max_comps = max(1, int(b_steps // max(1, cost_per_comp_nu1)))
+                    # Rank by proximity to p* (uncertain) + staleness
+                    priority = np.argsort(np.abs(self.last_p_hat - self.cfg.p_star) - 0.01 * self.staleness)
+                    selected = priority[:min(self.M, max_comps)]
+                    subset = [self.fleet[i] for i in selected]
+                    sampler_cfg = AllocationBudgetConfig(p_star=self.cfg.p_star, Nu0=1)
+                    sampler_s4 = DecisionFocusedSampler(sampler_cfg)
+                    sampler_res = sampler_s4.run_round_sampler(subset, policy="P5", total_step_budget=b_steps)
+                    for k, idx in enumerate(selected):
+                        decisions[idx] = sampler_res["decisions"][k]
+                        self.last_p_hat[idx] = sampler_res["P_hats"][k]
+                        allocated_Nu[idx] = sampler_res["allocated_Nu"][k]
+                        self.staleness[idx] = 0
+                    t_predict = sampler_res["total_steps_used"] / self.cost_model.base_throughput
+                    undecided_count = int(sampler_res["undecided_rate"] * len(selected))
 
             # Update staleness for un-updated components
             for i in range(self.M):

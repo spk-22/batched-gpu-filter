@@ -1,4 +1,4 @@
 @echo off
-cd /d "D:\batched gpu particle filter"
+cd /d "%~dp0"
 python -m streamlit run pf-fleet/demo/app_presentation.py
 pause

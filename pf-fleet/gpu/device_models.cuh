@@ -42,49 +42,73 @@ struct DeviceRng {
         z0 = r * std::cos(theta);
         z1 = r * std::sin(theta);
     }
+
+    __device__ void normal2_f(float& z0, float& z1) {
+        float u1 = static_cast<float>(uniform());
+        float u2 = static_cast<float>(uniform());
+        float r = std::sqrt(-2.0f * std::log(u1 > 1e-7f ? u1 : 1e-7f));
+        float theta = 2.0f * 3.14159265358979323846f * u2;
+        z0 = r * std::cos(theta);
+        z1 = r * std::sin(theta);
+    }
 };
 
-__device__ void step_model_device(int family_id, const double in_state[2], double out_state[2], 
-                                  const double noise[2], double dt = 1.0) {
+template <typename Real>
+__device__ void step_model_device_t(int family_id, const Real in_state[2], Real out_state[2],
+                                    const Real noise[2], Real dt = Real(1.0)) {
     if (family_id == FAMILY_BATTERY) {
-        double cap = in_state[0];
-        double rate = in_state[1];
-        double alpha = 0.002;
-        double new_rate = rate * (1.0 + alpha * dt) + noise[1];
-        if (new_rate < 1e-6) new_rate = 1e-6;
-        double new_cap = cap - rate * dt + noise[0];
+        Real cap = in_state[0];
+        Real rate = in_state[1];
+        Real alpha = Real(0.002);
+        Real new_rate = rate * (Real(1.0) + alpha * dt) + noise[1];
+        if (new_rate < Real(1e-6)) new_rate = Real(1e-6);
+        Real new_cap = cap - rate * dt + noise[0];
         out_state[0] = new_cap;
         out_state[1] = new_rate;
     } else if (family_id == FAMILY_BEARING) {
-        double h = in_state[0];
-        double beta = in_state[1];
-        double new_beta = beta + noise[1];
-        double new_h = h * std::exp(beta * dt) + noise[0];
-        if (new_h < 1e-4) new_h = 1e-4;
+        Real h = in_state[0];
+        Real beta = in_state[1];
+        Real new_beta = beta + noise[1];
+        Real new_h = h * std::exp(beta * dt) + noise[0];
+        if (new_h < Real(1e-4)) new_h = Real(1e-4);
         out_state[0] = new_h;
         out_state[1] = new_beta;
     } else if (family_id == FAMILY_TURBOFAN) {
-        double hi = in_state[0];
-        double rate = in_state[1];
-        double new_rate = rate * 1.001 + noise[1];
-        if (new_rate < 1e-6) new_rate = 1e-6;
-        double new_hi = hi - rate * dt + noise[0];
+        Real hi = in_state[0];
+        Real rate = in_state[1];
+        Real new_rate = rate * Real(1.001) + noise[1];
+        if (new_rate < Real(1e-6)) new_rate = Real(1e-6);
+        Real new_hi = hi - rate * dt + noise[0];
         out_state[0] = new_hi;
         out_state[1] = new_rate;
     } else { // FAMILY_CRACK
-        double a = in_state[0];
-        double sigma = in_state[1];
-        double C = 1.5e-11;
-        double m = 3.2;
-        double Y = 1.12;
-        double pi = 3.14159265358979323846;
-        double a_safe = a > 1e-6 ? a : 1e-6;
-        double delta_k = sigma * std::sqrt(pi * a_safe) * Y;
-        if (delta_k < 0.1) delta_k = 0.1;
-        double da = C * std::pow(delta_k, m) * dt + noise[0];
-        if (da < 0.0) da = 0.0;
+        Real a = in_state[0];
+        Real sigma = in_state[1];
+        Real C = Real(1.5e-11);
+        Real m = Real(3.2);
+        Real Y = Real(1.12);
+        Real pi = Real(3.14159265358979323846);
+        Real a_safe = a > Real(1e-6) ? a : Real(1e-6);
+        Real delta_k = sigma * std::sqrt(pi * a_safe) * Y;
+        if (delta_k < Real(0.1)) delta_k = Real(0.1);
+        Real da = C * std::pow(delta_k, m) * dt + noise[0];
+        if (da < Real(0.0)) da = Real(0.0);
         out_state[0] = a + da;
         out_state[1] = sigma + noise[1];
+    }
+}
+
+__device__ void step_model_device(int family_id, const double in_state[2], double out_state[2], 
+                                  const double noise[2], double dt = 1.0) {
+    step_model_device_t<double>(family_id, in_state, out_state, noise, dt);
+}
+
+template <typename Real>
+__device__ bool is_failed_device_t(int family_id, Real state_val, Real threshold) {
+    if (family_id == FAMILY_BATTERY || family_id == FAMILY_TURBOFAN) {
+        return state_val <= threshold;
+    } else {
+        return state_val >= threshold;
     }
 }
 

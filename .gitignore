@@ -6,6 +6,7 @@ __pycache__/
 *.o
 *.obj
 *.log
+colab/gpu_cuda_engine
 
 # Raw & large dataset folders / archives
 11.+Randomized+Battery+Usage+Data+Set/
